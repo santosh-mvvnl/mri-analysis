@@ -10,8 +10,10 @@ Purpose:
   summaries based on the following specific criteria:
     - OPR_FLG == 'Y' (Operational active consumer accounts)
     - LOAD >= 5 (Sanctioned load 5 kW/kVA/BHP and above)
-    - BILL_CYC_CD does NOT start with 'MD' (e.g. Non-MD / MRI cycles)
+    - BILL_CYC_CD does NOT start with 'MD' (Non-MD / MRI cycles)
     - Paid Amount is taken from TOTAL_PAY_AMT
+    - Current Assessment: excluding INF_BILL == 'Y' and excluding outliers (0 <= CURRENT_ASSESSMENT <= 10,00,000)
+    - Total Outstanding: sum of TOTAL_OUTSTANDING
 """
 
 import os
@@ -27,6 +29,7 @@ from collections import defaultdict
 
 DEFAULT_BASE_DIR = r"D:\Master Data\092026"
 DISCOMS = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
+DEFAULT_CA_OUTLIER_MAX = 1000000.0  # Rs. 10 Lakhs
 
 def parse_division_code(file_name: str) -> str:
     """Extract division code from file name, e.g. DVVNL_DIV211211_SEP_2026.csv.gz -> DIV211211."""
@@ -38,11 +41,12 @@ def parse_division_code(file_name: str) -> str:
         return parts[1].upper()
     return os.path.splitext(os.path.splitext(file_name)[0])[0]
 
-def process_file(file_path: str):
+def process_file(args_tuple):
     """
     Worker function to process a single .csv.gz file.
     Streams through the file using gzip and csv.reader for high accuracy.
     """
+    file_path, ca_outlier_max = args_tuple
     discom = os.path.basename(os.path.dirname(file_path))
     file_name = os.path.basename(file_path)
     div_code = parse_division_code(file_name)
@@ -51,19 +55,25 @@ def process_file(file_path: str):
     total_consumers = 0
     paying_consumers = 0
     total_paid_amt = 0.0
+    ca_consumers = 0
+    total_ca_amt = 0.0
+    total_outstanding_amt = 0.0
     
     try:
         with gzip.open(file_path, "rt", encoding="utf-8", errors="ignore") as f:
             reader = csv.reader(f)
             header = next(reader, None)
             if not header:
-                return discom, div_code, file_name, 0, 0, 0, 0.0
+                return discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0
             
             # Map column indices safely
             opr_idx = -1
             load_idx = -1
             cyc_idx = -1
             pay_idx = -1
+            ca_idx = -1
+            inf_idx = -1
+            tot_out_idx = -1
             
             for idx, col in enumerate(header):
                 clean_col = col.strip().strip('"').upper()
@@ -75,9 +85,15 @@ def process_file(file_path: str):
                     cyc_idx = idx
                 elif clean_col == "TOTAL_PAY_AMT":
                     pay_idx = idx
+                elif clean_col == "CURRENT_ASSESSMENT":
+                    ca_idx = idx
+                elif clean_col == "INF_BILL":
+                    inf_idx = idx
+                elif clean_col == "TOTAL_OUTSTANDING":
+                    tot_out_idx = idx
                     
             if -1 in (opr_idx, load_idx, cyc_idx, pay_idx):
-                return discom, div_code, file_name, 0, 0, 0, 0.0
+                return discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0
 
             for parts in reader:
                 total_rows += 1
@@ -93,6 +109,8 @@ def process_file(file_path: str):
                                 
                             if load_val >= 5.0:
                                 total_consumers += 1
+                                
+                                # Paid Amount
                                 p_str = parts[pay_idx].strip()
                                 if p_str:
                                     try:
@@ -102,24 +120,55 @@ def process_file(file_path: str):
                                             paying_consumers += 1
                                     except (ValueError, TypeError):
                                         pass
+                                
+                                # Current Assessment (excluding INF_BILL == 'Y' and excluding outliers)
+                                is_inf = False
+                                if inf_idx != -1 and len(parts) > inf_idx:
+                                    if parts[inf_idx].strip().upper() == "Y":
+                                        is_inf = True
+                                
+                                if not is_inf and ca_idx != -1 and len(parts) > ca_idx:
+                                    ca_str = parts[ca_idx].strip()
+                                    if ca_str:
+                                        try:
+                                            ca_val = float(ca_str)
+                                            # Outlier filter: non-negative and <= ca_outlier_max
+                                            if 0.0 <= ca_val <= ca_outlier_max:
+                                                total_ca_amt += ca_val
+                                                ca_consumers += 1
+                                        except (ValueError, TypeError):
+                                            pass
+                                            
+                                # Total Outstanding
+                                if tot_out_idx != -1 and len(parts) > tot_out_idx:
+                                    tot_str = parts[tot_out_idx].strip()
+                                    if tot_str:
+                                        try:
+                                            tot_amt = float(tot_str)
+                                            total_outstanding_amt += tot_amt
+                                        except (ValueError, TypeError):
+                                            pass
 
     except Exception as e:
         print(f"Error processing {file_name}: {e}", file=sys.stderr)
-        return discom, div_code, file_name, 0, 0, 0, 0.0
+        return discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0
 
-    return discom, div_code, file_name, total_rows, total_consumers, paying_consumers, total_paid_amt
+    return (discom, div_code, file_name, total_rows, total_consumers, 
+            paying_consumers, total_paid_amt, ca_consumers, total_ca_amt, total_outstanding_amt)
 
 def main():
     parser = argparse.ArgumentParser(description="UPPCL Master Billing Non-MD Consumers Analyzer")
     parser.add_argument("--input-dir", default=DEFAULT_BASE_DIR, help=f"Directory containing DISCOM folders (default: {DEFAULT_BASE_DIR})")
     parser.add_argument("--output-dir", default="output", help="Directory where summary CSV files will be stored (default: output)")
     parser.add_argument("--workers", type=int, default=min(14, os.cpu_count() or 4), help="Number of parallel worker processes")
+    parser.add_argument("--ca-outlier-max", type=float, default=DEFAULT_CA_OUTLIER_MAX, help=f"Max upper threshold for valid Current Assessment (default: {DEFAULT_CA_OUTLIER_MAX})")
     args = parser.parse_args()
 
     start_time = time.time()
     os.makedirs(args.output_dir, exist_ok=True)
     
     print(f"Scanning base directory: {args.input_dir}")
+    print(f"Assessment Filtering: Excluding INF_BILL == 'Y', 0 <= CURRENT_ASSESSMENT <= Rs. {args.ca_outlier_max:,.2f}")
     all_files = []
     for d in DISCOMS:
         d_path = os.path.join(args.input_dir, d)
@@ -142,22 +191,30 @@ def main():
         "total_rows": 0,
         "matching_consumers": 0,
         "paying_consumers": 0,
-        "total_paid_amt": 0.0
+        "total_paid_amt": 0.0,
+        "ca_consumers": 0,
+        "total_ca_amt": 0.0,
+        "total_outstanding_amt": 0.0
     })
     
     division_records = []
+    task_args = [(f, args.ca_outlier_max) for f in all_files]
     
     processed = 0
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
-        futures = {executor.submit(process_file, f): f for f in all_files}
+        futures = {executor.submit(process_file, t_arg): t_arg[0] for t_arg in task_args}
         for future in as_completed(futures):
-            discom, div_code, file_name, rows, consumers, paying, paid_amt = future.result()
+            (discom, div_code, file_name, rows, consumers, paying, paid_amt, 
+             ca_cnt, ca_amt, tot_out_amt) = future.result()
             
             discom_stats[discom]["files_count"] += 1
             discom_stats[discom]["total_rows"] += rows
             discom_stats[discom]["matching_consumers"] += consumers
             discom_stats[discom]["paying_consumers"] += paying
             discom_stats[discom]["total_paid_amt"] += paid_amt
+            discom_stats[discom]["ca_consumers"] += ca_cnt
+            discom_stats[discom]["total_ca_amt"] += ca_amt
+            discom_stats[discom]["total_outstanding_amt"] += tot_out_amt
             
             division_records.append({
                 "discom": discom,
@@ -166,7 +223,10 @@ def main():
                 "total_rows": rows,
                 "matching_consumers": consumers,
                 "paying_consumers": paying,
-                "total_paid_amt": round(paid_amt, 2)
+                "total_paid_amt": round(paid_amt, 2),
+                "ca_consumers": ca_cnt,
+                "current_assessment": round(ca_amt, 2),
+                "total_outstanding": round(tot_out_amt, 2)
             })
             
             processed += 1
@@ -178,15 +238,19 @@ def main():
     print(f"\nProcessing completed successfully in {total_time:.2f} seconds!\n")
 
     # Display DISCOM Summary Table
-    print("=" * 115)
-    print(f"{'DISCOM':<10} | {'Files':<6} | {'Total Rows':<14} | {'Matching Consumers':<18} | {'Paying Consumers':<16} | {'Total Paid Amount (Rs.)':<22} | {'Paid (Cr)':<10}")
-    print("=" * 115)
+    header_line = f"{'DISCOM':<8} | {'Files':<5} | {'Records':<12} | {'Matching':<10} | {'Paying':<9} | {'Paid Amt (Cr)':<14} | {'Current Assmt (Cr)':<19} | {'Total Outst (Cr)':<17}"
+    print("=" * len(header_line))
+    print(header_line)
+    print("=" * len(header_line))
     
     grand_files = 0
     grand_rows = 0
     grand_consumers = 0
     grand_paying = 0
     grand_paid_amt = 0.0
+    grand_ca_cnt = 0
+    grand_ca_amt = 0.0
+    grand_out_amt = 0.0
     
     discom_csv_rows = []
     for d in DISCOMS:
@@ -196,9 +260,15 @@ def main():
         grand_consumers += s["matching_consumers"]
         grand_paying += s["paying_consumers"]
         grand_paid_amt += s["total_paid_amt"]
-        cr_val = s["total_paid_amt"] / 10000000.0
+        grand_ca_cnt += s["ca_consumers"]
+        grand_ca_amt += s["total_ca_amt"]
+        grand_out_amt += s["total_outstanding_amt"]
         
-        print(f"{d:<10} | {s['files_count']:<6} | {s['total_rows']:<14,d} | {s['matching_consumers']:<18,d} | {s['paying_consumers']:<16,d} | Rs. {s['total_paid_amt']:<18,.2f} | {cr_val:>8.2f} Cr")
+        paid_cr = s["total_paid_amt"] / 10000000.0
+        ca_cr = s["total_ca_amt"] / 10000000.0
+        out_cr = s["total_outstanding_amt"] / 10000000.0
+        
+        print(f"{d:<8} | {s['files_count']:<5} | {s['total_rows']:<12,d} | {s['matching_consumers']:<10,d} | {s['paying_consumers']:<9,d} | Rs. {paid_cr:>8.2f} Cr | Rs. {ca_cr:>13.2f} Cr | Rs. {out_cr:>11.2f} Cr")
         
         discom_csv_rows.append({
             "DISCOM": d,
@@ -207,13 +277,21 @@ def main():
             "Matching_Consumers_Load_ge_5_Non_MD": s["matching_consumers"],
             "Consumers_With_Payment": s["paying_consumers"],
             "Total_Paid_Amount_INR": round(s["total_paid_amt"], 2),
-            "Total_Paid_Amount_Cr": round(cr_val, 2)
+            "Total_Paid_Amount_Cr": round(paid_cr, 2),
+            "Current_Assessment_Consumers": s["ca_consumers"],
+            "Current_Assessment_INR": round(s["total_ca_amt"], 2),
+            "Current_Assessment_Cr": round(ca_cr, 2),
+            "Total_Outstanding_INR": round(s["total_outstanding_amt"], 2),
+            "Total_Outstanding_Cr": round(out_cr, 2)
         })
 
-    grand_cr = grand_paid_amt / 10000000.0
-    print("-" * 115)
-    print(f"{'TOTAL':<10} | {grand_files:<6} | {grand_rows:<14,d} | {grand_consumers:<18,d} | {grand_paying:<16,d} | Rs. {grand_paid_amt:<18,.2f} | {grand_cr:>8.2f} Cr")
-    print("=" * 115)
+    grand_paid_cr = grand_paid_amt / 10000000.0
+    grand_ca_cr = grand_ca_amt / 10000000.0
+    grand_out_cr = grand_out_amt / 10000000.0
+    
+    print("-" * len(header_line))
+    print(f"{'TOTAL':<8} | {grand_files:<5} | {grand_rows:<12,d} | {grand_consumers:<10,d} | {grand_paying:<9,d} | Rs. {grand_paid_cr:>8.2f} Cr | Rs. {grand_ca_cr:>13.2f} Cr | Rs. {grand_out_cr:>11.2f} Cr")
+    print("=" * len(header_line))
 
     # Save DISCOM Summary CSV
     discom_csv_path = os.path.join(args.output_dir, "discom_summary_092026.csv")
@@ -221,7 +299,9 @@ def main():
         writer = csv.DictWriter(f, fieldnames=[
             "DISCOM", "Total_Files", "Total_Records_Scanned", 
             "Matching_Consumers_Load_ge_5_Non_MD", "Consumers_With_Payment", 
-            "Total_Paid_Amount_INR", "Total_Paid_Amount_Cr"
+            "Total_Paid_Amount_INR", "Total_Paid_Amount_Cr",
+            "Current_Assessment_Consumers", "Current_Assessment_INR", "Current_Assessment_Cr",
+            "Total_Outstanding_INR", "Total_Outstanding_Cr"
         ])
         writer.writeheader()
         writer.writerows(discom_csv_rows)
@@ -233,7 +313,12 @@ def main():
             "Matching_Consumers_Load_ge_5_Non_MD": grand_consumers,
             "Consumers_With_Payment": grand_paying,
             "Total_Paid_Amount_INR": round(grand_paid_amt, 2),
-            "Total_Paid_Amount_Cr": round(grand_cr, 2)
+            "Total_Paid_Amount_Cr": round(grand_paid_cr, 2),
+            "Current_Assessment_Consumers": grand_ca_cnt,
+            "Current_Assessment_INR": round(grand_ca_amt, 2),
+            "Current_Assessment_Cr": round(grand_ca_cr, 2),
+            "Total_Outstanding_INR": round(grand_out_amt, 2),
+            "Total_Outstanding_Cr": round(grand_out_cr, 2)
         })
     print(f"\n[Saved] DISCOM Summary CSV: {os.path.abspath(discom_csv_path)}")
 
@@ -243,7 +328,8 @@ def main():
     with open(div_csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=[
             "discom", "division_code", "file_name", "total_rows", 
-            "matching_consumers", "paying_consumers", "total_paid_amt"
+            "matching_consumers", "paying_consumers", "total_paid_amt",
+            "ca_consumers", "current_assessment", "total_outstanding"
         ])
         writer.writeheader()
         writer.writerows(division_records)
