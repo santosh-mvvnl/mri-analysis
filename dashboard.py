@@ -24,7 +24,7 @@ def load_data():
     return discom_df, div_df
 
 st.title("⚡ UPPCL Master Billing Analysis — Non-MD & MRI Cycles")
-st.caption("Month: **September 2026 (092026)** | Conditions: `OPR_FLG == 'Y'`, `LOAD >= 5 kW`, `BILL_CYC != MD*`, Paid = `TOTAL_PAY_AMT`")
+st.caption("Month: **September 2026 (092026)** | Conditions: `OPR_FLG == 'Y'`, `LOAD >= 5 kW`, `BILL_CYC != MD*`, Paid = `TOTAL_PAY_AMT`, CA: `INF_BILL == 'N'` & `0 <= CA <= LOAD * 10,000`")
 
 discom_df, div_df = load_data()
 
@@ -50,7 +50,7 @@ with col3:
     pay_pct = (total_row['Consumers_With_Payment'] / total_row['Matching_Consumers_Load_ge_5_Non_MD'] * 100) if total_row['Matching_Consumers_Load_ge_5_Non_MD'] else 0
     st.metric("Paying Consumers", f"{int(total_row['Consumers_With_Payment']):,}", f"{pay_pct:.1f}% Payment Ratio")
 with col4:
-    st.metric("Current Assessment", f"₹ {total_row['Current_Assessment_Cr']:,.2f} Cr", "Excl. Infructuous & Outliers")
+    st.metric("Current Assessment", f"₹ {total_row['Current_Assessment_Cr']:,.2f} Cr", "Normal Bills (INF_BILL=N, ≤10k/kW)")
 with col5:
     st.metric("Total Outstanding", f"₹ {total_row['Total_Outstanding_Cr']:,.2f} Cr", f"Paid: ₹ {total_row['Total_Paid_Amount_Cr']:,.2f} Cr")
 
@@ -163,8 +163,8 @@ with tab3:
        - Represents authentic payment receipts credited in the billing master for September 2026.
     
     5. **Current Assessment (`CURRENT_ASSESSMENT`):**
-       - Excludes infructuous bills (`INF_BILL == 'Y'`).
-       - Excludes negative adjustment anomalies (`< 0`) and upper outlier billing amounts (`> ₹10,00,000`).
+       - **Infructuous Exclusion:** Includes only normal bills where `INF_BILL == 'N'` (excludes `INF_BILL != 'N'`).
+       - **Dynamic Load Outlier Ceiling:** Excludes negative adjustments ($< 0$) and values exceeding $\\text{LOAD} \\times ₹10,000$ per month ($0 \\le \\text{CA} \\le \\text{LOAD} \\times 10,000$).
     
     6. **Total Outstanding (`TOTAL_OUTSTANDING`):**
        - Represents authentic cumulative arrears and outstanding dues owed by matching consumers.

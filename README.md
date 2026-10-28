@@ -14,7 +14,7 @@ It isolates high-load consumers on **non-MD (Meter Download) billing cycles** an
 - **`LOAD >= 5.0`**: Sanctioned load 5 kW / kVA / BHP and above.
 - **`BILL_CYC_CD NOT LIKE 'MD%'`**: Billing cycle code does **not** start with `MD` (e.g. `MRI`, `SBM`, `HV`, `QB01`).
 - **`TOTAL_PAY_AMT`**: Authentic payment realization credited in the billing cycle.
-- **`CURRENT_ASSESSMENT`**: Excludes infructuous bills (`INF_BILL == 'Y'`) and outlier values (`0 <= CA <= ₹10,00,000`).
+- **`CURRENT_ASSESSMENT`**: Retains normal bills (`INF_BILL == 'N'`) and applies dynamic load-based physical limit ($0 \le \text{CA} \le \text{LOAD} \times ₹10,000$).
 - **`TOTAL_OUTSTANDING`**: Cumulative arrears and dues balance.
 
 ---
@@ -23,12 +23,12 @@ It isolates high-load consumers on **non-MD (Meter Download) billing cycles** an
 
 | DISCOM | Total Files | Records Scanned | Matching Consumers | Paying Consumers | Paid Amount (₹ Cr) | Current Assmt (₹ Cr) | Total Outstanding (₹ Cr) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DVVNL** | 114 | 8,692,421 | 472,317 | 87,420 | ₹ 426.80 Cr | ₹ 592.84 Cr | ₹ 10,239.85 Cr |
-| **KESCO** | 20 | 1,109,208 | 50,453 | 37,896 | ₹ 124.07 Cr | ₹ 87.73 Cr | ₹ 2,415.92 Cr |
-| **MVVNL** | 169 | 12,687,766 | 535,548 | 179,029 | ₹ 500.72 Cr | ₹ 553.83 Cr | ₹ 6,345.22 Cr |
-| **PuVVNL** | 144 | 13,949,898 | 353,925 | 122,706 | ₹ 396.56 Cr | ₹ 384.13 Cr | ₹ 8,841.01 Cr |
-| **PVVNL** | 168 | 10,174,482 | 1,000,285 | 352,493 | ₹ 1,136.80 Cr | ₹ 1,187.03 Cr | ₹ 8,983.85 Cr |
-| **TOTAL** | **615** | **46,613,775** | **2,412,528** | **779,544** | **₹ 2,584.95 Cr** | **₹ 2,805.56 Cr** | **₹ 36,825.84 Cr** |
+| **DVVNL** | 114 | 8,692,421 | 472,317 | 87,420 | ₹ 426.80 Cr | ₹ 758.65 Cr | ₹ 10,239.85 Cr |
+| **KESCO** | 20 | 1,109,208 | 50,453 | 37,896 | ₹ 124.07 Cr | ₹ 119.97 Cr | ₹ 2,415.92 Cr |
+| **MVVNL** | 169 | 12,687,766 | 535,548 | 179,029 | ₹ 500.72 Cr | ₹ 662.94 Cr | ₹ 6,345.22 Cr |
+| **PuVVNL** | 144 | 13,949,898 | 353,925 | 122,706 | ₹ 396.56 Cr | ₹ 497.84 Cr | ₹ 8,841.01 Cr |
+| **PVVNL** | 168 | 10,174,482 | 1,000,285 | 352,493 | ₹ 1,136.80 Cr | ₹ 1,612.90 Cr | ₹ 8,983.85 Cr |
+| **TOTAL** | **615** | **46,613,775** | **2,412,528** | **779,544** | **₹ 2,584.95 Cr** | **₹ 3,652.29 Cr** | **₹ 36,825.84 Cr** |
 
 ---
 

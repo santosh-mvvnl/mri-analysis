@@ -12,7 +12,8 @@ Purpose:
     - LOAD >= 5 (Sanctioned load 5 kW/kVA/BHP and above)
     - BILL_CYC_CD does NOT start with 'MD' (Non-MD / MRI cycles)
     - Paid Amount is taken from TOTAL_PAY_AMT
-    - Current Assessment: excluding INF_BILL == 'Y' and excluding outliers (0 <= CURRENT_ASSESSMENT <= 10,00,000)
+    - Current Assessment: Normal bills only (INF_BILL == 'N') and excluding
+      outliers (0 <= CURRENT_ASSESSMENT <= LOAD * 10,000 Rs/Month)
     - Total Outstanding: sum of TOTAL_OUTSTANDING
 """
 
@@ -29,7 +30,7 @@ from collections import defaultdict
 
 DEFAULT_BASE_DIR = r"D:\Master Data\092026"
 DISCOMS = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
-DEFAULT_CA_OUTLIER_MAX = 1000000.0  # Rs. 10 Lakhs
+DEFAULT_RATE_PER_KW = 10000.0  # Rs. 10,000 / kW / Month
 
 def parse_division_code(file_name: str) -> str:
     """Extract division code from file name, e.g. DVVNL_DIV211211_SEP_2026.csv.gz -> DIV211211."""
@@ -46,7 +47,7 @@ def process_file(args_tuple):
     Worker function to process a single .csv.gz file.
     Streams through the file using gzip and csv.reader for high accuracy.
     """
-    file_path, ca_outlier_max = args_tuple
+    file_path, rate_per_kw = args_tuple
     discom = os.path.basename(os.path.dirname(file_path))
     file_name = os.path.basename(file_path)
     div_code = parse_division_code(file_name)
@@ -121,23 +122,21 @@ def process_file(args_tuple):
                                     except (ValueError, TypeError):
                                         pass
                                 
-                                # Current Assessment (excluding INF_BILL == 'Y' and excluding outliers)
-                                is_inf = False
+                                # Current Assessment: Only normal bills (INF_BILL == 'N') and excluding outliers
                                 if inf_idx != -1 and len(parts) > inf_idx:
-                                    if parts[inf_idx].strip().upper() == "Y":
-                                        is_inf = True
-                                
-                                if not is_inf and ca_idx != -1 and len(parts) > ca_idx:
-                                    ca_str = parts[ca_idx].strip()
-                                    if ca_str:
-                                        try:
-                                            ca_val = float(ca_str)
-                                            # Outlier filter: non-negative and <= ca_outlier_max
-                                            if 0.0 <= ca_val <= ca_outlier_max:
-                                                total_ca_amt += ca_val
-                                                ca_consumers += 1
-                                        except (ValueError, TypeError):
-                                            pass
+                                    inf = parts[inf_idx].strip().upper()
+                                    if inf == "N" and ca_idx != -1 and len(parts) > ca_idx:
+                                        ca_str = parts[ca_idx].strip()
+                                        if ca_str:
+                                            try:
+                                                ca_val = float(ca_str)
+                                                max_ca = load_val * rate_per_kw
+                                                # Outlier filter: 0 <= CA <= LOAD * rate_per_kw
+                                                if 0.0 <= ca_val <= max_ca:
+                                                    total_ca_amt += ca_val
+                                                    ca_consumers += 1
+                                            except (ValueError, TypeError):
+                                                pass
                                             
                                 # Total Outstanding
                                 if tot_out_idx != -1 and len(parts) > tot_out_idx:
@@ -161,14 +160,14 @@ def main():
     parser.add_argument("--input-dir", default=DEFAULT_BASE_DIR, help=f"Directory containing DISCOM folders (default: {DEFAULT_BASE_DIR})")
     parser.add_argument("--output-dir", default="output", help="Directory where summary CSV files will be stored (default: output)")
     parser.add_argument("--workers", type=int, default=min(14, os.cpu_count() or 4), help="Number of parallel worker processes")
-    parser.add_argument("--ca-outlier-max", type=float, default=DEFAULT_CA_OUTLIER_MAX, help=f"Max upper threshold for valid Current Assessment (default: {DEFAULT_CA_OUTLIER_MAX})")
+    parser.add_argument("--rate-per-kw", type=float, default=DEFAULT_RATE_PER_KW, help=f"Outlier ceiling rate in Rs/kW/Month (default: {DEFAULT_RATE_PER_KW})")
     args = parser.parse_args()
 
     start_time = time.time()
     os.makedirs(args.output_dir, exist_ok=True)
     
     print(f"Scanning base directory: {args.input_dir}")
-    print(f"Assessment Filtering: Excluding INF_BILL == 'Y', 0 <= CURRENT_ASSESSMENT <= Rs. {args.ca_outlier_max:,.2f}")
+    print(f"Assessment Filter: INF_BILL == 'N' (Normal bills), 0 <= CURRENT_ASSESSMENT <= LOAD * Rs. {args.rate_per_kw:,.2f}/Month")
     all_files = []
     for d in DISCOMS:
         d_path = os.path.join(args.input_dir, d)
@@ -198,7 +197,7 @@ def main():
     })
     
     division_records = []
-    task_args = [(f, args.ca_outlier_max) for f in all_files]
+    task_args = [(f, args.rate_per_kw) for f in all_files]
     
     processed = 0
     with ProcessPoolExecutor(max_workers=args.workers) as executor:

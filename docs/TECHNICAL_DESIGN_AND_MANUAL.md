@@ -15,7 +15,7 @@ flowchart TD
     B --> C["Worker Process: Gzip In-Memory Stream"]
     C --> D["RFC 4180 CSV Reader Engine"]
     D --> E{"Filter Condition Evaluation"}
-    E -- "OPR_FLG == 'Y' AND<br/>LOAD >= 5.0 AND<br/>BILL_CYC_CD NOT LIKE 'MD%'" --> F["Extract Metrics:<br/>TOTAL_PAY_AMT<br/>CURRENT_ASSESSMENT (excl. inf_bill & outliers)<br/>TOTAL_OUTSTANDING"]
+    E -- "OPR_FLG == 'Y' AND<br/>LOAD >= 5.0 AND<br/>BILL_CYC_CD NOT LIKE 'MD%'" --> F["Extract Metrics:<br/>TOTAL_PAY_AMT<br/>CURRENT_ASSESSMENT (INF_BILL == 'N' & 0 <= CA <= LOAD * 10k)<br/>TOTAL_OUTSTANDING"]
     E -- "Does not meet criteria" --> G["Discard Record"]
     F --> H["Per-File Aggregates (Division Code)"]
     H --> I["Collector Accumulator"]
@@ -32,7 +32,13 @@ flowchart TD
 - **Role**: Command-Line Interface (CLI) parallel data extraction engine.
 - **Key Functions**:
   - `parse_division_code(file_name)`: Regex extraction of Division Code (`DIV...`) from file naming conventions.
-  - `process_file(args_tuple)`: Streams `.csv.gz` through `gzip.open` and `csv.reader`. Evaluates operational status, sanctioned load, billing cycle, paid amount, infructuous status, outlier assessments, and outstanding balances.
+  - `process_file(args_tuple)`: Streams `.csv.gz` through `gzip.open` and `csv.reader`. Applies:
+    - `OPR_FLG == 'Y'`
+    - `LOAD >= 5.0`
+    - `BILL_CYC_CD` not starting with `MD`
+    - Paid Amount = `TOTAL_PAY_AMT`
+    - Current Assessment: Normal bills only (`INF_BILL == 'N'`), $0 \le \text{CA} \le \text{LOAD} \times 10,000$ ₹/Month.
+    - Total Outstanding = `TOTAL_OUTSTANDING`.
   - `main()`: Scans DISCOM directories, schedules jobs across `ProcessPoolExecutor`, accumulates global and division metrics, and writes summary CSV files.
 
 #### 2.2 `dashboard.py`
@@ -66,7 +72,7 @@ Optional flags:
 - `--input-dir "D:\Master Data\092026"` : Customize master data input folder.
 - `--output-dir "output"` : Destination folder for generated summary CSVs.
 - `--workers 14` : Number of CPU workers for parallelization.
-- `--ca-outlier-max 1000000.0` : Maximum ceiling for valid current assessments (default: ₹10 Lakhs).
+- `--rate-per-kw 10000.0` : Maximum assessment rate in ₹/kW/Month (default: ₹10,000).
 
 #### 3.3 Running the Interactive Dashboard
 Launch the interactive dashboard with:
