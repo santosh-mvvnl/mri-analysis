@@ -307,40 +307,51 @@ if discom_df is None or div_df is None or gran_df is None:
             st.rerun()
     st.stop()
 
-def render_checkbox_dropdown(label, options, key_prefix):
+# ----------------- HIERARCHICAL CHECKBOX FILTERING & PERSISTENT USER CHOICE STORAGE -----------------
+# Master dimension domains across UP
+discom_master = sorted(gran_df["discom"].dropna().unique().tolist())
+zone_master = sorted(gran_df["zone"].dropna().unique().tolist())
+circle_master = sorted(gran_df["circle"].dropna().unique().tolist())
+div_master = sorted(gran_df["division_name"].dropna().unique().tolist())
+load_cat_master = ["5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
+supply_type_master = sorted(gran_df["supply_type"].dropna().unique().tolist())
+status_master = sorted(gran_df["con_status"].dropna().unique().tolist())
+
+# Initialize persistent user choice memory for all options across UP (default: all True)
+def init_dim_choices(dim, all_options):
+    key = f"user_choices_{dim}"
+    if key not in st.session_state:
+        st.session_state[key] = {opt: True for opt in all_options}
+    return st.session_state[key]
+
+choices_discom = init_dim_choices("discom", discom_master)
+choices_zone = init_dim_choices("zone", zone_master)
+choices_circle = init_dim_choices("circle", circle_master)
+choices_div = init_dim_choices("div", div_master)
+choices_load_cat = init_dim_choices("load_cat", load_cat_master)
+choices_supply_type = init_dim_choices("supply_type", supply_type_master)
+choices_status = init_dim_choices("con_status", status_master)
+
+def on_filter_checkbox_toggle(key_prefix, opt):
+    widget_key = f"{key_prefix}_chk_{opt}"
+    val = st.session_state.get(widget_key, True)
+    st.session_state[f"user_choices_{key_prefix}"][opt] = val
+
+def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     """
-    Renders an openable dropdown filter using st.popover with adjacent checkboxes.
-    Each filter operates with complete state isolation and instant badge synchronization:
-    - Dedicated persistent selection set stored in st.session_state[f"filter_sel_{key_prefix}"].
-    - Pre-render synchronization from widget keys ensures instant badge and count reactivity.
-    - Bulk 'Select All' and 'Clear All' buttons modify ONLY this filter's selection set.
-    - Other filters are NEVER reset or altered unless the dedicated 'Reset All Filters' button is clicked.
+    Renders an openable dropdown filter strictly presenting available_options derived from upstream selections,
+    while remembering and reflecting the user's last checked/unchecked choice for each option.
     """
-    if not options:
-        return []
+    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
 
-    state_key = f"filter_sel_{key_prefix}"
-    if state_key not in st.session_state:
-        st.session_state[state_key] = set(options)
-
-    # Pre-render synchronization from widget keys ensures instant count update on every click
-    for opt in options:
-        k = f"{key_prefix}_chk_{opt}"
-        if k in st.session_state:
-            if st.session_state[k]:
-                st.session_state[state_key].add(opt)
-            else:
-                st.session_state[state_key].discard(opt)
-        else:
-            st.session_state[k] = (opt in st.session_state[state_key])
-
-    # Re-evaluate active selection after instant synchronization
-    active_selected = [opt for opt in options if opt in st.session_state[state_key]]
-    total = len(options)
+    # Identify active items among currently available options in scope
+    active_selected = [opt for opt in available_options if choice_dict.get(opt, True)]
+    total = len(available_options)
     n_sel = len(active_selected)
 
-    # Format button badge text instantly
-    if n_sel == total:
+    if total == 0:
+        badge = "0 Available"
+    elif n_sel == total:
         badge = f"All ({total})"
     elif n_sel == 0:
         badge = "0 Selected"
@@ -352,104 +363,84 @@ def render_checkbox_dropdown(label, options, key_prefix):
         badge = f"{n_sel}/{total} Selected"
 
     popover_label = f"{label}: {badge}"
-    
+
     with st.popover(popover_label, use_container_width=True):
         st.markdown(f"**{label}**")
-        b_c1, b_c2 = st.columns(2)
-        if b_c1.button("Select All", key=f"{key_prefix}_btn_all", use_container_width=True):
-            st.session_state[state_key].update(options)
-            for opt in options:
-                st.session_state[f"{key_prefix}_chk_{opt}"] = True
-            st.rerun()
-        if b_c2.button("Clear All", key=f"{key_prefix}_btn_clr", use_container_width=True):
-            st.session_state[state_key].difference_update(options)
-            for opt in options:
-                st.session_state[f"{key_prefix}_chk_{opt}"] = False
-            st.rerun()
+        if total > 0:
+            b_c1, b_c2 = st.columns(2)
+            if b_c1.button("Select All", key=f"{key_prefix}_btn_all", use_container_width=True):
+                for opt in available_options:
+                    choice_dict[opt] = True
+                    st.session_state[f"{key_prefix}_chk_{opt}"] = True
+                st.rerun()
+            if b_c2.button("Clear All", key=f"{key_prefix}_btn_clr", use_container_width=True):
+                for opt in available_options:
+                    choice_dict[opt] = False
+                    st.session_state[f"{key_prefix}_chk_{opt}"] = False
+                st.rerun()
 
-        # If more than 8 options, provide an instant search filter
-        filter_text = ""
-        if total > 8:
-            filter_text = st.text_input(
-                "Filter",
-                key=f"{key_prefix}_search",
-                placeholder="🔍 Type to filter list...",
-                label_visibility="collapsed"
-            )
+            filter_text = ""
+            if total > 8:
+                filter_text = st.text_input(
+                    "Filter",
+                    key=f"{key_prefix}_search",
+                    placeholder="🔍 Type to filter list...",
+                    label_visibility="collapsed"
+                )
 
-        visible_options = [opt for opt in options if filter_text.lower() in str(opt).lower()] if filter_text else options
+            visible_options = [opt for opt in available_options if filter_text.lower() in str(opt).lower()] if filter_text else available_options
 
-        # Scrollable container for checkboxes
-        container_height = 240 if total > 6 else min(200, max(80, total * 38))
-        with st.container(height=container_height):
-            for opt in visible_options:
-                chk_key = f"{key_prefix}_chk_{opt}"
-                st.checkbox(str(opt), key=chk_key)
+            container_height = 240 if total > 6 else min(200, max(80, total * 38))
+            with st.container(height=container_height):
+                for opt in visible_options:
+                    widget_key = f"{key_prefix}_chk_{opt}"
+                    current_val = choice_dict.get(opt, True)
+                    st.session_state[widget_key] = current_val
+                    st.checkbox(
+                        str(opt),
+                        key=widget_key,
+                        on_change=on_filter_checkbox_toggle,
+                        args=(key_prefix, opt)
+                    )
+        else:
+            st.caption("No options available for the current upstream selection.")
 
-    # Re-evaluate active selected from this filter's isolated set
-    return [opt for opt in options if opt in st.session_state[state_key]]
-
-# Master dimension options (full authentic portal domains across UP)
-discom_master = sorted(gran_df["discom"].dropna().unique().tolist())
-zone_master = sorted(gran_df["zone"].dropna().unique().tolist())
-circle_master = sorted(gran_df["circle"].dropna().unique().tolist())
-div_master = sorted(gran_df["division_name"].dropna().unique().tolist())
-load_cat_master = ["5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
-supply_type_master = sorted(gran_df["supply_type"].dropna().unique().tolist())
-status_master = sorted(gran_df["con_status"].dropna().unique().tolist())
+    return active_selected
 
 # ----------------- 1. CONTEXTUAL DROPDOWN FILTERS ABOVE SUMMARIES (RULE #7) -----------------
 with st.container():
     st.markdown("#### 🔍 Contextual Navigation & Administrative Filters")
     
-    # Row 1: Administrative Hierarchy (Cascading Checkbox Dropdowns with Isolation)
+    # Row 1: Administrative Hierarchy (Strict Upstream Cascading)
     f_c1, f_c2, f_c3, f_c4 = st.columns(4)
     with f_c1:
-        sel_discoms = render_checkbox_dropdown("1. DISCOMs", discom_master, "discom")
+        active_discoms = render_hierarchical_checkbox_dropdown("1. DISCOMs", discom_master, "discom")
 
-    # Cascading safe options for Zone
-    if sel_discoms and len(sel_discoms) < len(discom_master):
-        zone_options = sorted(gran_df[gran_df["discom"].isin(sel_discoms)]["zone"].dropna().unique().tolist())
-    else:
-        zone_options = zone_master
-
+    # Downstream ZONES strictly in accordance with selected DISCOMs
+    avail_zones = sorted(gran_df[gran_df["discom"].isin(active_discoms)]["zone"].dropna().unique().tolist()) if active_discoms else []
     with f_c2:
-        sel_zones = render_checkbox_dropdown("2. ZONES", zone_options, "zone")
+        active_zones = render_hierarchical_checkbox_dropdown("2. ZONES", avail_zones, "zone")
 
-    # Cascading safe options for Circle
-    if sel_zones and len(sel_zones) < len(zone_master):
-        circle_options = sorted(gran_df[gran_df["zone"].isin(sel_zones)]["circle"].dropna().unique().tolist())
-    elif sel_discoms and len(sel_discoms) < len(discom_master):
-        circle_options = sorted(gran_df[gran_df["discom"].isin(sel_discoms)]["circle"].dropna().unique().tolist())
-    else:
-        circle_options = circle_master
-
+    # Downstream CIRCLES strictly in accordance with selected DISCOMs & ZONES
+    avail_circles = sorted(gran_df[gran_df["discom"].isin(active_discoms) & gran_df["zone"].isin(active_zones)]["circle"].dropna().unique().tolist()) if (active_discoms and active_zones) else []
     with f_c3:
-        sel_circles = render_checkbox_dropdown("3. CIRCLES", circle_options, "circle")
+        active_circles = render_hierarchical_checkbox_dropdown("3. CIRCLES", avail_circles, "circle")
 
-    # Cascading safe options for Division
-    if sel_circles and len(sel_circles) < len(circle_master):
-        div_options = sorted(gran_df[gran_df["circle"].isin(sel_circles)]["division_name"].dropna().unique().tolist())
-    elif sel_zones and len(sel_zones) < len(zone_master):
-        div_options = sorted(gran_df[gran_df["zone"].isin(sel_zones)]["division_name"].dropna().unique().tolist())
-    elif sel_discoms and len(sel_discoms) < len(discom_master):
-        div_options = sorted(gran_df[gran_df["discom"].isin(sel_discoms)]["division_name"].dropna().unique().tolist())
-    else:
-        div_options = div_master
-
+    # Downstream DIVISIONS strictly in accordance with selected DISCOMs, ZONES & CIRCLES
+    avail_divs = sorted(gran_df[gran_df["discom"].isin(active_discoms) & gran_df["zone"].isin(active_zones) & gran_df["circle"].isin(active_circles)]["division_name"].dropna().unique().tolist()) if (active_discoms and active_zones and active_circles) else []
     with f_c4:
-        sel_divs = render_checkbox_dropdown("4. DIVISIONS", div_options, "div")
+        active_divs = render_hierarchical_checkbox_dropdown("4. DIVISIONS", avail_divs, "div")
 
-    # Row 2: Consumer Attributes & Reset Action (Cascading Checkbox Dropdowns with Isolation)
+    # Row 2: Consumer Attributes & Reset Action
     f_r1, f_r2, f_r3, f_r4 = st.columns(4)
     with f_r1:
-        sel_load_cats = render_checkbox_dropdown("5. LOAD CATEGORIES", load_cat_master, "load_cat")
+        active_load_cats = render_hierarchical_checkbox_dropdown("5. LOAD CATEGORIES", load_cat_master, "load_cat")
 
     with f_r2:
-        sel_supply_types = render_checkbox_dropdown("6. SUPPLY TYPES", supply_type_master, "supply_type")
+        active_supply_types = render_hierarchical_checkbox_dropdown("6. SUPPLY TYPES", supply_type_master, "supply_type")
 
     with f_r3:
-        sel_statuses = render_checkbox_dropdown("7. CONNECTION STATUS", status_master, "con_status")
+        active_statuses = render_hierarchical_checkbox_dropdown("7. CONNECTION STATUS", status_master, "con_status")
 
     with f_r4:
         st.write("")
@@ -458,22 +449,16 @@ with st.container():
             st.session_state.clear()
             st.rerun()
 
-# Apply isolated active selections simultaneously
-df_filtered = gran_df.copy()
-if len(sel_discoms) < len(discom_master):
-    df_filtered = df_filtered[df_filtered["discom"].isin(sel_discoms)]
-if len(sel_zones) < len(zone_master):
-    df_filtered = df_filtered[df_filtered["zone"].isin(sel_zones)]
-if len(sel_circles) < len(circle_master):
-    df_filtered = df_filtered[df_filtered["circle"].isin(sel_circles)]
-if len(sel_divs) < len(div_master):
-    df_filtered = df_filtered[df_filtered["division_name"].isin(sel_divs)]
-if len(sel_load_cats) < len(load_cat_master):
-    df_filtered = df_filtered[df_filtered["load_category"].isin(sel_load_cats)]
-if len(sel_supply_types) < len(supply_type_master):
-    df_filtered = df_filtered[df_filtered["supply_type"].isin(sel_supply_types)]
-if len(sel_statuses) < len(status_master):
-    df_filtered = df_filtered[df_filtered["con_status"].isin(sel_statuses)]
+# Apply active selections simultaneously
+df_filtered = gran_df[
+    gran_df["discom"].isin(active_discoms) &
+    gran_df["zone"].isin(active_zones) &
+    gran_df["circle"].isin(active_circles) &
+    gran_df["division_name"].isin(active_divs) &
+    gran_df["load_category"].isin(active_load_cats) &
+    gran_df["supply_type"].isin(active_supply_types) &
+    gran_df["con_status"].isin(active_statuses)
+]
 
 st.markdown("---")
 
@@ -491,32 +476,32 @@ outst_cr = total_outst / 1e7
 compliance_pct = (paying_consumers / total_consumers * 100) if total_consumers > 0 else 0.0
 
 # Active scope descriptions for KPI cards
-if len(sel_discoms) == len(discom_master):
+if len(active_discoms) == len(discom_master):
     scope_discom = "All DISCOMs"
-elif len(sel_discoms) == 1:
-    scope_discom = str(sel_discoms[0])
-elif len(sel_discoms) == 0:
+elif len(active_discoms) == 1:
+    scope_discom = str(active_discoms[0])
+elif len(active_discoms) == 0:
     scope_discom = "No DISCOM"
 else:
-    scope_discom = f"{len(sel_discoms)} DISCOMs"
+    scope_discom = f"{len(active_discoms)} DISCOMs"
 
-if len(sel_divs) == len(div_master):
+if len(active_divs) == len(div_master):
     scope_div = "All Divisions"
-elif len(sel_divs) == 1:
-    scope_div = str(sel_divs[0])
-elif len(sel_divs) == 0:
+elif len(active_divs) == 1:
+    scope_div = str(active_divs[0])
+elif len(active_divs) == 0:
     scope_div = "No Division"
 else:
-    scope_div = f"{len(sel_divs)} Divisions"
+    scope_div = f"{len(active_divs)} Divisions"
 
 # Determine KPI download URLs based on active filter scope
-if len(sel_divs) == 1 and not df_filtered.empty:
-    div_code_series = gran_df[gran_df["division_name"] == sel_divs[0]]["division_code"]
+if len(active_divs) == 1 and not df_filtered.empty:
+    div_code_series = gran_df[gran_df["division_name"] == active_divs[0]]["division_code"]
     kpi_slug = str(div_code_series.iloc[0]) if not div_code_series.empty else "ALL_UP"
-elif len(sel_discoms) == 1:
-    kpi_slug = str(sel_discoms[0])
-elif len(sel_load_cats) == 1:
-    kpi_slug = sel_load_cats[0].replace(" ", "_")
+elif len(active_discoms) == 1:
+    kpi_slug = str(active_discoms[0])
+elif len(active_load_cats) == 1:
+    kpi_slug = active_load_cats[0].replace(" ", "_")
 else:
     kpi_slug = "ALL_UP"
 
