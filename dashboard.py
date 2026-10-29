@@ -311,72 +311,72 @@ if discom_df is None or div_df is None or gran_df is None:
 with st.container():
     st.markdown("#### 🔍 Contextual Navigation & Administrative Filters")
     
-    # Row 1: Administrative Hierarchy (Cascading)
+    # Row 1: Administrative Hierarchy (Cascading Checkbox Dropdowns)
     f_c1, f_c2, f_c3, f_c4 = st.columns(4)
     with f_c1:
-        discom_options = ["All DISCOMs"] + sorted(gran_df["discom"].dropna().unique().tolist())
-        sel_discom = st.selectbox("1. DISCOM:", options=discom_options, index=0)
+        discom_all = sorted(gran_df["discom"].dropna().unique().tolist())
+        sel_discoms = st.multiselect("1. DISCOMs (Checkboxes):", options=discom_all, placeholder="All DISCOMs (check to filter)")
 
-    if sel_discom == "All DISCOMs":
-        df_step1 = gran_df.copy()
+    if sel_discoms:
+        df_step1 = gran_df[gran_df["discom"].isin(sel_discoms)].copy()
     else:
-        df_step1 = gran_df[gran_df["discom"] == sel_discom].copy()
+        df_step1 = gran_df.copy()
 
     with f_c2:
-        zone_options = ["All Zones"] + sorted(df_step1["zone"].dropna().unique().tolist())
-        sel_zone = st.selectbox("2. ZONE:", options=zone_options, index=0)
+        zone_all = sorted(df_step1["zone"].dropna().unique().tolist())
+        sel_zones = st.multiselect("2. ZONES (Checkboxes):", options=zone_all, placeholder="All Zones (check to filter)")
 
-    if sel_zone == "All Zones":
-        df_step2 = df_step1.copy()
+    if sel_zones:
+        df_step2 = df_step1[df_step1["zone"].isin(sel_zones)].copy()
     else:
-        df_step2 = df_step1[df_step1["zone"] == sel_zone].copy()
+        df_step2 = df_step1.copy()
 
     with f_c3:
-        circle_options = ["All Circles"] + sorted(df_step2["circle"].dropna().unique().tolist())
-        sel_circle = st.selectbox("3. CIRCLE:", options=circle_options, index=0)
+        circle_all = sorted(df_step2["circle"].dropna().unique().tolist())
+        sel_circles = st.multiselect("3. CIRCLES (Checkboxes):", options=circle_all, placeholder="All Circles (check to filter)")
 
-    if sel_circle == "All Circles":
-        df_step3 = df_step2.copy()
+    if sel_circles:
+        df_step3 = df_step2[df_step2["circle"].isin(sel_circles)].copy()
     else:
-        df_step3 = df_step2[df_step2["circle"] == sel_circle].copy()
+        df_step3 = df_step2.copy()
 
     with f_c4:
-        div_options = ["All Divisions"] + sorted(df_step3["division_name"].dropna().unique().tolist())
-        sel_div = st.selectbox("4. DIVISION:", options=div_options, index=0)
+        div_all = sorted(df_step3["division_name"].dropna().unique().tolist())
+        sel_divs = st.multiselect("4. DIVISIONS (Checkboxes):", options=div_all, placeholder="All Divisions (check to filter)")
 
-    if sel_div == "All Divisions":
-        df_step4 = df_step3.copy()
+    if sel_divs:
+        df_step4 = df_step3[df_step3["division_name"].isin(sel_divs)].copy()
     else:
-        df_step4 = df_step3[df_step3["division_name"] == sel_div].copy()
+        df_step4 = df_step3.copy()
 
-    # Row 2: Consumer Attributes & Reset Action
+    # Row 2: Consumer Attributes & Reset Action (Cascading Checkbox Dropdowns)
     f_r1, f_r2, f_r3, f_r4 = st.columns(4)
     with f_r1:
-        load_cat_options = ["All Load Categories", "5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
-        sel_load_cat = st.selectbox("5. LOAD CATEGORY:", options=load_cat_options, index=0)
+        load_cat_all = ["5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
+        sel_load_cats = st.multiselect("5. LOAD CATEGORIES (Checkboxes):", options=load_cat_all, placeholder="All Load Categories (check to filter)")
 
-    if sel_load_cat == "All Load Categories":
-        df_step5 = df_step4.copy()
+    if sel_load_cats:
+        df_step5 = df_step4[df_step4["load_category"].isin(sel_load_cats)].copy()
     else:
-        df_step5 = df_step4[df_step4["load_category"] == sel_load_cat].copy()
+        df_step5 = df_step4.copy()
 
     with f_r2:
-        supply_type_options = ["All Supply Types"] + sorted(df_step5["supply_type"].dropna().unique().tolist())
-        sel_supply_type = st.selectbox("6. SUPPLY TYPE:", options=supply_type_options, index=0)
+        supply_type_all = sorted(df_step5["supply_type"].dropna().unique().tolist())
+        sel_supply_types = st.multiselect("6. SUPPLY TYPES (Checkboxes):", options=supply_type_all, placeholder="All Supply Types (check to filter)")
 
-    if sel_supply_type == "All Supply Types":
-        df_step6 = df_step5.copy()
+    if sel_supply_types:
+        df_step6 = df_step5[df_step5["supply_type"].isin(sel_supply_types)].copy()
     else:
-        df_step6 = df_step5[df_step5["supply_type"] == sel_supply_type].copy()
+        df_step6 = df_step5.copy()
 
     with f_r3:
-        status_options = ["All Statuses"] + sorted(df_step6["con_status"].dropna().unique().tolist())
-        sel_status = st.selectbox("7. CONNECTION STATUS:", options=status_options, index=0)
+        status_all = sorted(df_step6["con_status"].dropna().unique().tolist())
+        sel_statuses = st.multiselect("7. CONNECTION STATUS (Checkboxes):", options=status_all, placeholder="All Statuses (check to filter)")
 
-    if sel_status == "All Statuses":
-        df_filtered = df_step6.copy()
+    if sel_statuses:
+        df_filtered = df_step6[df_step6["con_status"].isin(sel_statuses)].copy()
     else:
-        df_filtered = df_step6[df_step6["con_status"] == sel_status].copy()
+        df_filtered = df_step6.copy()
 
     with f_r4:
         st.write("")
@@ -400,13 +400,24 @@ ca_cr = total_ca / 1e7
 outst_cr = total_outst / 1e7
 compliance_pct = (paying_consumers / total_consumers * 100) if total_consumers > 0 else 0.0
 
+# Active scope descriptions for KPI cards
+if sel_discoms:
+    scope_discom = ", ".join(sel_discoms) if len(sel_discoms) <= 2 else f"{len(sel_discoms)} DISCOMs"
+else:
+    scope_discom = "All DISCOMs"
+
+if sel_divs:
+    scope_div = ", ".join(sel_divs) if len(sel_divs) <= 2 else f"{len(sel_divs)} Divisions"
+else:
+    scope_div = "All Divisions"
+
 # Determine KPI download URLs based on active filter scope
-if sel_div != "All Divisions" and not df_step4.empty:
+if sel_divs and len(sel_divs) == 1 and not df_step4.empty:
     kpi_slug = str(df_step4["division_code"].iloc[0])
-elif sel_discom != "All DISCOMs":
-    kpi_slug = str(sel_discom)
-elif sel_load_cat != "All Load Categories":
-    kpi_slug = sel_load_cat.replace(" ", "_")
+elif sel_discoms and len(sel_discoms) == 1:
+    kpi_slug = str(sel_discoms[0])
+elif sel_load_cats and len(sel_load_cats) == 1:
+    kpi_slug = sel_load_cats[0].replace(" ", "_")
 else:
     kpi_slug = "ALL_UP"
 
@@ -434,7 +445,7 @@ render_html(f"""
     <div class="kpi-card">
         <div class="kpi-title">Matching Consumers (MRI & HV)</div>
         <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}" download="{kpi_m_fname}">{format_in(total_consumers)}</a></div>
-        <div class="kpi-subtext">Active Scope: <b>{html.escape(sel_discom)}</b> | {html.escape(sel_div)}</div>
+        <div class="kpi-subtext">Active Scope: <b>{html.escape(scope_discom)}</b> | {html.escape(scope_div)}</div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Paying Consumers Realization</div>
