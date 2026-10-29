@@ -13,6 +13,17 @@ def render_html(raw_html: str):
     cleaned = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
     st.html(cleaned)
 
+def make_cell_link(display_text, file_url, download_filename, is_numeric=False, is_gt=False, custom_style=""):
+    """Wraps any table value into a clickable download hyperlink."""
+    if is_gt:
+        cls = "table-link-gt"
+    elif is_numeric:
+        cls = "table-link-num"
+    else:
+        cls = "table-link-text"
+    style_attr = f' style="{custom_style}"' if custom_style else ""
+    return f'<a class="{cls}" href="{file_url}" download="{download_filename}"{style_attr}>{display_text}</a>'
+
 # ----------------- PAGE CONFIGURATION -----------------
 st.set_page_config(
     page_title="UPPCL Master Billing MRI & HV Analysis",
@@ -151,16 +162,40 @@ render_html("""
         border-bottom: none;
     }
 
-    /* In-Cell Direct Hyperlinks */
-    .table-link {
+    /* In-Cell Direct Hyperlinks Across All Values */
+    .table-link, .table-link-text {
         color: #0284c7 !important;
-        font-weight: 700;
+        font-weight: 600;
         text-decoration: underline !important;
         text-underline-offset: 3px;
         cursor: pointer;
     }
-    .table-link:hover {
+    .table-link:hover, .table-link-text:hover {
         color: #0369a1 !important;
+        text-decoration: underline !important;
+    }
+    .table-link-num {
+        color: #0f172a !important;
+        font-weight: 600;
+        text-decoration: underline !important;
+        text-underline-offset: 3px;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+    }
+    .table-link-num:hover {
+        color: #0284c7 !important;
+        text-decoration: underline !important;
+    }
+    .table-link-gt {
+        color: #0369a1 !important;
+        font-weight: 700;
+        text-decoration: underline !important;
+        text-underline-offset: 3px;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
+    }
+    .table-link-gt:hover {
+        color: #0284c7 !important;
         text-decoration: underline !important;
     }
 
@@ -393,42 +428,57 @@ with tab1:
         c_cr = c_amt / 1e7
         o_cr = o_amt / 1e7
 
-        # In-cell download hyperlinks
+        # Universal in-cell download hyperlinks on EVERY value
         file_link = f"app/static/{d_name}_consumers.csv.gz"
-        d_cell = f'<a class="table-link" href="{file_link}" download="{d_name}_consumers.csv.gz">{d_name}</a>'
-        m_cell = f'<a class="table-link" href="{file_link}" download="{d_name}_consumers.csv.gz">{m_cnt:,}</a>'
-        btn_cell = f'<a class="action-btn" href="{file_link}" download="{d_name}_consumers.csv.gz">⬇️ Download {d_name} Superset (161 cols)</a>'
+        fname = f"{d_name}_consumers.csv.gz"
+
+        c_dname = make_cell_link(d_name, file_link, fname, is_numeric=False)
+        c_mcnt = make_cell_link(f"{m_cnt:,}", file_link, fname, is_numeric=True)
+        c_pcnt = make_cell_link(f"{p_cnt:,}", file_link, fname, is_numeric=True)
+        c_comp = make_cell_link(f"{comp:.1f}%", file_link, fname, is_numeric=True)
+        c_pcr = make_cell_link(f"₹ {p_cr:,.2f} Cr", file_link, fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_ccr = make_cell_link(f"₹ {c_cr:,.2f} Cr", file_link, fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_ocr = make_cell_link(f"₹ {o_cr:,.2f} Cr", file_link, fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+        c_pamt = make_cell_link(f"₹ {p_amt:,.2f}", file_link, fname, is_numeric=True)
+        btn_cell = f'<a class="action-btn" href="{file_link}" download="{fname}">⬇️ Download {d_name} Superset (161 cols)</a>'
 
         table_rows_html.append(f"""
         <tr>
-            <td>{d_cell}</td>
-            <td class="num">{m_cell}</td>
-            <td class="num">{p_cnt:,}</td>
-            <td class="num">{comp:.1f}%</td>
-            <td class="num">₹ {p_cr:,.2f} Cr</td>
-            <td class="num">₹ {c_cr:,.2f} Cr</td>
-            <td class="num">₹ {o_cr:,.2f} Cr</td>
-            <td class="num">₹ {p_amt:,.2f}</td>
+            <td>{c_dname}</td>
+            <td class="num">{c_mcnt}</td>
+            <td class="num">{c_pcnt}</td>
+            <td class="num">{c_comp}</td>
+            <td class="num">{c_pcr}</td>
+            <td class="num">{c_ccr}</td>
+            <td class="num">{c_ocr}</td>
+            <td class="num">{c_pamt}</td>
             <td style="text-align:center;">{btn_cell}</td>
         </tr>
         """)
 
-    # Sticky Grand Total Row
+    # Sticky Grand Total Row with universal hyperlinks on EVERY value
     gt_file_link = "app/static/ALL_UP_consumers.csv.gz"
-    gt_d_cell = f'<a class="table-link" href="{gt_file_link}" download="ALL_UP_consumers.csv.gz" style="color:#0369a1 !important;">GRAND TOTAL</a>'
-    gt_m_cell = f'<a class="table-link" href="{gt_file_link}" download="ALL_UP_consumers.csv.gz" style="color:#0369a1 !important;">{total_consumers:,}</a>'
-    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_file_link}" download="ALL_UP_consumers.csv.gz">⬇️ Download Statewide Superset (895k)</a>'
+    gt_fname = "ALL_UP_consumers.csv.gz"
+    gt_d_cell = make_cell_link("GRAND TOTAL", gt_file_link, gt_fname, is_gt=True)
+    gt_m_cell = make_cell_link(f"{total_consumers:,}", gt_file_link, gt_fname, is_gt=True)
+    gt_p_cell = make_cell_link(f"{paying_consumers:,}", gt_file_link, gt_fname, is_gt=True)
+    gt_comp_cell = make_cell_link(f"{compliance_pct:.1f}%", gt_file_link, gt_fname, is_gt=True)
+    gt_pcr_cell = make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_file_link, gt_fname, is_gt=True)
+    gt_ccr_cell = make_cell_link(f"₹ {ca_cr:,.2f} Cr", gt_file_link, gt_fname, is_gt=True)
+    gt_ocr_cell = make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_file_link, gt_fname, is_gt=True)
+    gt_pamt_cell = make_cell_link(f"₹ {total_paid:,.2f}", gt_file_link, gt_fname, is_gt=True)
+    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_file_link}" download="{gt_fname}">⬇️ Download Statewide Superset (895k)</a>'
 
     gt_row_html = f"""
     <tr class="grand-total-row">
         <td>{gt_d_cell}</td>
         <td class="num">{gt_m_cell}</td>
-        <td class="num">{paying_consumers:,}</td>
-        <td class="num">{compliance_pct:.1f}%</td>
-        <td class="num">₹ {paid_cr:,.2f} Cr</td>
-        <td class="num">₹ {ca_cr:,.2f} Cr</td>
-        <td class="num">₹ {outst_cr:,.2f} Cr</td>
-        <td class="num">₹ {total_paid:,.2f}</td>
+        <td class="num">{gt_p_cell}</td>
+        <td class="num">{gt_comp_cell}</td>
+        <td class="num">{gt_pcr_cell}</td>
+        <td class="num">{gt_ccr_cell}</td>
+        <td class="num">{gt_ocr_cell}</td>
+        <td class="num">{gt_pamt_cell}</td>
         <td style="text-align:center;">{gt_btn_cell}</td>
     </tr>
     """
@@ -540,51 +590,73 @@ with tab2:
         c_cr = c_amt / 1e7
         o_cr = o_amt / 1e7
 
-        # Dossier download path
+        # Universal in-cell download hyperlinks on EVERY value
         dossier_url = f"app/static/{d_code}_consumers.csv.gz"
-        code_cell = f'<a class="table-link" href="{dossier_url}" download="{d_code}_161cols.csv.gz">{d_code}</a>'
-        name_cell = f'<a class="table-link" href="{dossier_url}" download="{d_code}_161cols.csv.gz">{html.escape(d_name)}</a>'
-        m_cell = f'<a class="table-link" href="{dossier_url}" download="{d_code}_161cols.csv.gz">{m_cnt:,}</a>'
-        btn_cell = f'<a class="action-btn" href="{dossier_url}" download="{d_code}_161cols.csv.gz">⬇️ Download {d_code}</a>'
+        fname = f"{d_code}_161cols.csv.gz"
+
+        c_discom = make_cell_link(d_discom, dossier_url, fname)
+        c_zone = make_cell_link(d_zone, dossier_url, fname)
+        c_circle = make_cell_link(d_circle, dossier_url, fname)
+        c_code = make_cell_link(d_code, dossier_url, fname)
+        c_name = make_cell_link(html.escape(d_name), dossier_url, fname)
+        c_dist = make_cell_link(d_dist, dossier_url, fname)
+        c_mcnt = make_cell_link(f"{m_cnt:,}", dossier_url, fname, is_numeric=True)
+        c_pcnt = make_cell_link(f"{p_cnt:,}", dossier_url, fname, is_numeric=True)
+        c_comp = make_cell_link(f"{comp:.1f}%", dossier_url, fname, is_numeric=True)
+        c_pcr = make_cell_link(f"₹ {p_cr:,.2f} Cr", dossier_url, fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_ccr = make_cell_link(f"₹ {c_cr:,.2f} Cr", dossier_url, fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_ocr = make_cell_link(f"₹ {o_cr:,.2f} Cr", dossier_url, fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+        btn_cell = f'<a class="action-btn" href="{dossier_url}" download="{fname}">⬇️ Download {d_code}</a>'
 
         div_rows_html.append(f"""
         <tr>
-            <td>{d_discom}</td>
-            <td>{d_zone}</td>
-            <td>{d_circle}</td>
-            <td>{code_cell}</td>
-            <td>{name_cell}</td>
-            <td>{d_dist}</td>
-            <td class="num">{m_cell}</td>
-            <td class="num">{p_cnt:,}</td>
-            <td class="num">{comp:.1f}%</td>
-            <td class="num">₹ {p_cr:,.2f} Cr</td>
-            <td class="num">₹ {c_cr:,.2f} Cr</td>
-            <td class="num">₹ {o_cr:,.2f} Cr</td>
+            <td>{c_discom}</td>
+            <td>{c_zone}</td>
+            <td>{c_circle}</td>
+            <td>{c_code}</td>
+            <td>{c_name}</td>
+            <td>{c_dist}</td>
+            <td class="num">{c_mcnt}</td>
+            <td class="num">{c_pcnt}</td>
+            <td class="num">{c_comp}</td>
+            <td class="num">{c_pcr}</td>
+            <td class="num">{c_ccr}</td>
+            <td class="num">{c_ocr}</td>
             <td style="text-align:center;">{btn_cell}</td>
         </tr>
         """)
 
-    # Sticky Grand Total Row for Divisions
+    # Sticky Grand Total Row for Divisions with universal hyperlinks on EVERY value
     gt_file_link = "app/static/ALL_UP_consumers.csv.gz"
-    gt_div_name = f'<a class="table-link" href="{gt_file_link}" download="ALL_UP_consumers.csv.gz" style="color:#0369a1 !important;">STATEWIDE TOTAL ({len(div_agg):,} DIVISIONS)</a>'
-    gt_div_m_cell = f'<a class="table-link" href="{gt_file_link}" download="ALL_UP_consumers.csv.gz" style="color:#0369a1 !important;">{total_consumers:,}</a>'
-    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{gt_file_link}" download="ALL_UP_consumers.csv.gz">⬇️ Download Full Statewide (895k)</a>'
+    gt_fname = "ALL_UP_consumers.csv.gz"
+    gt_d_cell = make_cell_link("ALL", gt_file_link, gt_fname, is_gt=True)
+    gt_z_cell = make_cell_link("STATEWIDE", gt_file_link, gt_fname, is_gt=True)
+    gt_c_cell = make_cell_link("STATEWIDE", gt_file_link, gt_fname, is_gt=True)
+    gt_code_cell = make_cell_link("GRAND TOTAL", gt_file_link, gt_fname, is_gt=True)
+    gt_div_name = make_cell_link(f"STATEWIDE TOTAL ({len(div_agg):,} DIVISIONS)", gt_file_link, gt_fname, is_gt=True)
+    gt_dist_cell = make_cell_link("ALL DISTRICTS", gt_file_link, gt_fname, is_gt=True)
+    gt_div_m_cell = make_cell_link(f"{total_consumers:,}", gt_file_link, gt_fname, is_gt=True)
+    gt_div_p_cell = make_cell_link(f"{paying_consumers:,}", gt_file_link, gt_fname, is_gt=True)
+    gt_div_comp = make_cell_link(f"{compliance_pct:.1f}%", gt_file_link, gt_fname, is_gt=True)
+    gt_div_pcr = make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_file_link, gt_fname, is_gt=True)
+    gt_div_ccr = make_cell_link(f"₹ {ca_cr:,.2f} Cr", gt_file_link, gt_fname, is_gt=True)
+    gt_div_ocr = make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_file_link, gt_fname, is_gt=True)
+    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{gt_file_link}" download="{gt_fname}">⬇️ Download Full Statewide (895k)</a>'
 
     gt_div_row_html = f"""
     <tr class="grand-total-row">
-        <td>ALL</td>
-        <td>STATEWIDE</td>
-        <td>STATEWIDE</td>
-        <td>GRAND TOTAL</td>
+        <td>{gt_d_cell}</td>
+        <td>{gt_z_cell}</td>
+        <td>{gt_c_cell}</td>
+        <td>{gt_code_cell}</td>
         <td>{gt_div_name}</td>
-        <td>ALL DISTRICTS</td>
+        <td>{gt_dist_cell}</td>
         <td class="num">{gt_div_m_cell}</td>
-        <td class="num">{paying_consumers:,}</td>
-        <td class="num">{compliance_pct:.1f}%</td>
-        <td class="num">₹ {paid_cr:,.2f} Cr</td>
-        <td class="num">₹ {ca_cr:,.2f} Cr</td>
-        <td class="num">₹ {outst_cr:,.2f} Cr</td>
+        <td class="num">{gt_div_p_cell}</td>
+        <td class="num">{gt_div_comp}</td>
+        <td class="num">{gt_div_pcr}</td>
+        <td class="num">{gt_div_ccr}</td>
+        <td class="num">{gt_div_ocr}</td>
         <td style="text-align:center;">{gt_div_btn}</td>
     </tr>
     """
@@ -660,27 +732,38 @@ with tab3:
             o_amt = float(row["total_outstanding"]) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
+            d_url = "app/static/ALL_UP_consumers.csv.gz"
+            d_fname = "ALL_UP_consumers.csv.gz"
+
+            c_cat = make_cell_link(f"<b>{l_cat}</b>", d_url, d_fname)
+            c_mcnt = make_cell_link(f"{m_cnt:,}", d_url, d_fname, is_numeric=True)
+            c_pcnt = make_cell_link(f"{p_cnt:,}", d_url, d_fname, is_numeric=True)
+            c_comp = make_cell_link(f"{comp:.1f}%", d_url, d_fname, is_numeric=True)
+            c_pamt = make_cell_link(f"₹ {p_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#059669 !important;")
+            c_camt = make_cell_link(f"₹ {c_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+            c_oamt = make_cell_link(f"₹ {o_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+
             load_rows_html.append(f"""
             <tr>
-                <td><b>{l_cat}</b></td>
-                <td class="num">{m_cnt:,}</td>
-                <td class="num">{p_cnt:,}</td>
-                <td class="num">{comp:.1f}%</td>
-                <td class="num">₹ {p_amt:,.2f} Cr</td>
-                <td class="num">₹ {c_amt:,.2f} Cr</td>
-                <td class="num">₹ {o_amt:,.2f} Cr</td>
+                <td>{c_cat}</td>
+                <td class="num">{c_mcnt}</td>
+                <td class="num">{c_pcnt}</td>
+                <td class="num">{c_comp}</td>
+                <td class="num">{c_pamt}</td>
+                <td class="num">{c_camt}</td>
+                <td class="num">{c_oamt}</td>
             </tr>
             """)
 
         load_gt_html = f"""
         <tr class="grand-total-row">
-            <td>GRAND TOTAL</td>
-            <td class="num">{total_consumers:,}</td>
-            <td class="num">{paying_consumers:,}</td>
-            <td class="num">{compliance_pct:.1f}%</td>
-            <td class="num">₹ {paid_cr:,.2f} Cr</td>
-            <td class="num">₹ {ca_cr:,.2f} Cr</td>
-            <td class="num">₹ {outst_cr:,.2f} Cr</td>
+            <td>{make_cell_link("GRAND TOTAL", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{total_consumers:,}", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{paying_consumers:,}", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {paid_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {ca_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {outst_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
         </tr>
         """
 
@@ -725,25 +808,35 @@ with tab3:
             o_amt = float(row["total_outstanding"]) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
+            d_url = "app/static/ALL_UP_consumers.csv.gz"
+            d_fname = "ALL_UP_consumers.csv.gz"
+
+            c_cs = make_cell_link(f"<b>{cs_val}</b>", d_url, d_fname)
+            c_mcnt = make_cell_link(f"{m_cnt:,}", d_url, d_fname, is_numeric=True)
+            c_pcnt = make_cell_link(f"{p_cnt:,}", d_url, d_fname, is_numeric=True)
+            c_comp = make_cell_link(f"{comp:.1f}%", d_url, d_fname, is_numeric=True)
+            c_pamt = make_cell_link(f"₹ {p_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#059669 !important;")
+            c_oamt = make_cell_link(f"₹ {o_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+
             cs_rows_html.append(f"""
             <tr>
-                <td><b>{cs_val}</b></td>
-                <td class="num">{m_cnt:,}</td>
-                <td class="num">{p_cnt:,}</td>
-                <td class="num">{comp:.1f}%</td>
-                <td class="num">₹ {p_amt:,.2f} Cr</td>
-                <td class="num">₹ {o_amt:,.2f} Cr</td>
+                <td>{c_cs}</td>
+                <td class="num">{c_mcnt}</td>
+                <td class="num">{c_pcnt}</td>
+                <td class="num">{c_comp}</td>
+                <td class="num">{c_pamt}</td>
+                <td class="num">{c_oamt}</td>
             </tr>
             """)
 
         cs_gt_html = f"""
         <tr class="grand-total-row">
-            <td>GRAND TOTAL</td>
-            <td class="num">{total_consumers:,}</td>
-            <td class="num">{paying_consumers:,}</td>
-            <td class="num">{compliance_pct:.1f}%</td>
-            <td class="num">₹ {paid_cr:,.2f} Cr</td>
-            <td class="num">₹ {outst_cr:,.2f} Cr</td>
+            <td>{make_cell_link("GRAND TOTAL", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{total_consumers:,}", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{paying_consumers:,}", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {paid_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {outst_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
         </tr>
         """
 
@@ -789,27 +882,38 @@ with tab3:
         o_amt = float(row["total_outstanding"]) / 1e7
         comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
+        d_url = "app/static/ALL_UP_consumers.csv.gz"
+        d_fname = "ALL_UP_consumers.csv.gz"
+
+        c_st = make_cell_link(f"<b>{st_code}</b>", d_url, d_fname)
+        c_mcnt = make_cell_link(f"{m_cnt:,}", d_url, d_fname, is_numeric=True)
+        c_pcnt = make_cell_link(f"{p_cnt:,}", d_url, d_fname, is_numeric=True)
+        c_comp = make_cell_link(f"{comp:.1f}%", d_url, d_fname, is_numeric=True)
+        c_pamt = make_cell_link(f"₹ {p_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_camt = make_cell_link(f"₹ {c_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_oamt = make_cell_link(f"₹ {o_amt:,.2f} Cr", d_url, d_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+
         st_rows_html.append(f"""
         <tr>
-            <td><b>{st_code}</b></td>
-            <td class="num">{m_cnt:,}</td>
-            <td class="num">{p_cnt:,}</td>
-            <td class="num">{comp:.1f}%</td>
-            <td class="num">₹ {p_amt:,.2f} Cr</td>
-            <td class="num">₹ {c_amt:,.2f} Cr</td>
-            <td class="num">₹ {o_amt:,.2f} Cr</td>
+            <td>{c_st}</td>
+            <td class="num">{c_mcnt}</td>
+            <td class="num">{c_pcnt}</td>
+            <td class="num">{c_comp}</td>
+            <td class="num">{c_pamt}</td>
+            <td class="num">{c_camt}</td>
+            <td class="num">{c_oamt}</td>
         </tr>
         """)
 
     st_gt_html = f"""
     <tr class="grand-total-row">
-        <td>GRAND TOTAL (ALL SUPPLY TYPES)</td>
-        <td class="num">{total_consumers:,}</td>
-        <td class="num">{paying_consumers:,}</td>
-        <td class="num">{compliance_pct:.1f}%</td>
-        <td class="num">₹ {paid_cr:,.2f} Cr</td>
-        <td class="num">₹ {ca_cr:,.2f} Cr</td>
-        <td class="num">₹ {outst_cr:,.2f} Cr</td>
+        <td>{make_cell_link("GRAND TOTAL (ALL SUPPLY TYPES)", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"{total_consumers:,}", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"{paying_consumers:,}", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"₹ {paid_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"₹ {ca_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"₹ {outst_cr:,.2f} Cr", "app/static/ALL_UP_consumers.csv.gz", "ALL_UP_consumers.csv.gz", is_gt=True)}</td>
     </tr>
     """
 
