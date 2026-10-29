@@ -47,3 +47,6 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 *.log
+
+# Heavy consumer dossier archives (generated locally by pipeline)
+output/consumer_dossiers/

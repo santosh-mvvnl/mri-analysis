@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 r"""
-MRI Analysis - Master Billing Data Processor (MRI & HV Focus)
+MRI Analysis - Master Billing Data Processor (MRI & HV Focus with Superset Dossiers)
 Author: santosh-mvvnl
 Repository: MRI Analysis
 
 Purpose:
   Reads compressed master billing data (.csv.gz) across UP DISCOMs
   (DVVNL, KESCO, MVVNL, PuVVNL, PVVNL) and generates DISCOM, Division,
-  and Multi-Dimensional Sliced summaries based on the following criteria:
+  Multi-Dimensional Sliced summaries, and Division-wise Consumer Dossiers (154+ columns)
+  based on the following criteria:
     - OPR_FLG == 'Y' (Operational active consumer accounts)
     - LOAD >= 5 (Sanctioned load 5 kW/kVA/BHP and above)
     - BILL_CYC_CD in ('MRI', 'HV') (Strictly MRI and High-Voltage cycles)
     - Paid Amount is taken from TOTAL_PAY_AMT
     - Current Assessment: Normal bills only (INF_BILL == 'N') and excluding
-      outliers (0 <= CURRENT_ASSESSMENT <= LOAD * 10,000 Rs/Month)
+      outliers (0 <= CURRENT_ASSESSMENT <= LOAD * 10,00,000 Rs/Month)
     - Total Outstanding: sum of TOTAL_OUTSTANDING
     - Mapped with D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx (Major Divisions)
+    - Exports 154-column superset consumer dossiers per division for instant download
 """
 
 import os
@@ -80,10 +82,10 @@ def get_load_category(load_val: float) -> str:
 def process_file(args_tuple):
     """
     Worker function to process a single .csv.gz file.
-    Aggregates overall file totals AND multidimensional slice tuples:
-      (supply_type, load_category, con_status) -> metrics
+    Streams raw archive, filters matching rows, computes metrics, and writes
+    the division's 154-column consumer dossier to output/consumer_dossiers/<div_code>.csv.gz.
     """
-    file_path, rate_per_kw = args_tuple
+    file_path, rate_per_kw, dossiers_dir, div_info = args_tuple
     discom = os.path.basename(os.path.dirname(file_path))
     file_name = os.path.basename(file_path)
     div_code = parse_division_code(file_name)
@@ -96,9 +98,9 @@ def process_file(args_tuple):
     total_ca_amt = 0.0
     total_outstanding_amt = 0.0
     
-    # Slices: key = (supply_type, load_cat, con_status)
-    # val = [consumers, paying, paid_amt, ca_cnt, ca_amt, outst_amt]
+    # Slices: (supply_type, load_cat, con_status) -> metrics
     slices = defaultdict(lambda: [0, 0, 0.0, 0, 0.0, 0.0])
+    matching_consumer_rows = []
     
     try:
         with gzip.open(file_path, "rt", encoding="utf-8", errors="ignore") as f:
@@ -107,7 +109,7 @@ def process_file(args_tuple):
             if not header:
                 return (discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0, {})
             
-            # Find column indices
+            # Map column indices safely
             col_map = {}
             for idx, col in enumerate(header):
                 col_map[col.strip().strip('"').upper()] = idx
@@ -131,18 +133,18 @@ def process_file(args_tuple):
                     opr = parts[opr_idx].strip().upper()
                     if opr == "Y":
                         cyc = parts[cyc_idx].strip().upper()
-                        # Condition 3: Strictly MRI or HV cycles
+                        # Condition: Strictly MRI or HV
                         if cyc in ("MRI", "HV"):
                             try:
                                 load_val = float(parts[load_idx].strip())
                             except (ValueError, TypeError):
                                 load_val = 0.0
                                 
-                            # Condition 2: LOAD >= 5
+                            # Condition: LOAD >= 5
                             if load_val >= 5.0:
                                 total_consumers += 1
                                 
-                                # Dimensions for slicing
+                                # Slicing dimensions
                                 st_val = parts[st_idx].strip().upper() if (st_idx != -1 and len(parts) > st_idx and parts[st_idx].strip()) else "OTHER"
                                 cs_val = parts[cs_idx].strip().upper() if (cs_idx != -1 and len(parts) > cs_idx and parts[cs_idx].strip()) else "IN SERVICE"
                                 load_cat = get_load_category(load_val)
@@ -162,7 +164,7 @@ def process_file(args_tuple):
                                     except (ValueError, TypeError):
                                         p_amt = 0.0
                                 
-                                # Current Assessment: Normal bills only (INF_BILL == 'N') and 0 <= CA <= LOAD * 10000
+                                # Current Assessment: Normal bills only (INF_BILL == 'N') & 0 <= CA <= LOAD * 10000
                                 is_ca_valid = 0
                                 ca_amt = 0.0
                                 if inf_idx != -1 and len(parts) > inf_idx:
@@ -194,25 +196,49 @@ def process_file(args_tuple):
 
                                 # Update Slice
                                 s_row = slices[slice_key]
-                                s_row[0] += 1          # consumers
-                                s_row[1] += is_paying  # paying
-                                s_row[2] += p_amt      # paid_amt
-                                s_row[3] += is_ca_valid # ca_consumers
-                                s_row[4] += ca_amt     # ca_amt
-                                s_row[5] += tot_amt    # outst_amt
+                                s_row[0] += 1
+                                s_row[1] += is_paying
+                                s_row[2] += p_amt
+                                s_row[3] += is_ca_valid
+                                s_row[4] += ca_amt
+                                s_row[5] += tot_amt
+                                
+                                # Save full row + hierarchy attributes for superset dossier
+                                hierarchy_prefix = [
+                                    discom,
+                                    div_info["zone"],
+                                    div_info["circle"],
+                                    div_code,
+                                    div_info["division_name"],
+                                    div_info["district"],
+                                    load_cat
+                                ]
+                                matching_consumer_rows.append(hierarchy_prefix + parts)
+
+        # Write division consumer dossier if any matching consumers exist
+        if matching_consumer_rows and dossiers_dir:
+            os.makedirs(dossiers_dir, exist_ok=True)
+            dossier_path = os.path.join(dossiers_dir, f"{div_code}_consumers.csv.gz")
+            extended_header = [
+                "DISCOM_MAPPED", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE_MAPPED", 
+                "DIVISION_NAME", "DISTRICT_MAPPED", "LOAD_CATEGORY_MAPPED"
+            ] + header
+            with gzip.open(dossier_path, "wt", newline="", encoding="utf-8") as out_f:
+                writer = csv.writer(out_f)
+                writer.writerow(extended_header)
+                writer.writerows(matching_consumer_rows)
 
     except Exception as e:
         print(f"Error processing {file_name}: {e}", file=sys.stderr)
         return (discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0, {})
 
-    # Convert slices to plain dict of tuples
     plain_slices = dict(slices)
     return (discom, div_code, file_name, total_rows, total_consumers, 
             paying_consumers, total_paid_amt, ca_consumers, total_ca_amt, 
             total_outstanding_amt, plain_slices)
 
 def main():
-    parser = argparse.ArgumentParser(description="UPPCL Master Billing MRI & HV Cycles Analyzer")
+    parser = argparse.ArgumentParser(description="UPPCL Master Billing MRI & HV Analysis with Superset Dossiers")
     parser.add_argument("--input-dir", default=DEFAULT_BASE_DIR, help=f"Directory containing DISCOM folders (default: {DEFAULT_BASE_DIR})")
     parser.add_argument("--output-dir", default="output", help="Directory where summary CSV files will be stored (default: output)")
     parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_FILE, help="Path to UPPCL Division Code Mapping.xlsx")
@@ -222,6 +248,8 @@ def main():
 
     start_time = time.time()
     os.makedirs(args.output_dir, exist_ok=True)
+    dossiers_dir = os.path.join(args.output_dir, "consumer_dossiers")
+    os.makedirs(dossiers_dir, exist_ok=True)
     
     # 1. Load Division Mapping
     div_mapping = load_division_mapping(args.mapping_file)
@@ -229,6 +257,7 @@ def main():
     print(f"Scanning base directory: {args.input_dir}")
     print("Filter: OPR_FLG == 'Y', LOAD >= 5, BILL_CYC_CD in ('MRI', 'HV')")
     print(f"Assessment Filter: INF_BILL == 'N' (Normal bills), 0 <= CURRENT_ASSESSMENT <= LOAD * Rs. {args.rate_per_kw:,.2f}/Month")
+    print(f"Consumer Dossiers Directory: {os.path.abspath(dossiers_dir)}")
     
     all_files = []
     for d in DISCOMS:
@@ -260,7 +289,21 @@ def main():
     
     division_records = []
     granular_records = []
-    task_args = [(f, args.rate_per_kw) for f in all_files]
+    
+    # Build task args with division mapping info
+    task_args = []
+    for f in all_files:
+        fname = os.path.basename(f)
+        dcode = parse_division_code(fname)
+        discom = os.path.basename(os.path.dirname(f))
+        dinfo = div_mapping.get(dcode, {
+            "division_name": f"{dcode} (Unmapped)",
+            "circle": f"{discom} Circle Others",
+            "zone": f"{discom} Zone Others",
+            "discom": discom,
+            "district": "Others"
+        })
+        task_args.append((f, args.rate_per_kw, dossiers_dir, dinfo))
     
     processed = 0
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
@@ -278,7 +321,6 @@ def main():
             discom_stats[discom]["total_ca_amt"] += ca_amt
             discom_stats[discom]["total_outstanding_amt"] += tot_out_amt
             
-            # Map division hierarchy
             div_info = div_mapping.get(div_code, {
                 "division_name": f"{div_code} (Unmapped)",
                 "circle": f"{discom} Circle Others",
@@ -304,7 +346,6 @@ def main():
                 "total_outstanding": round(tot_out_amt, 2)
             })
             
-            # Append granular slices
             for (st_val, load_cat, cs_val), s_vals in file_slices.items():
                 granular_records.append({
                     "discom": discom,
@@ -388,7 +429,7 @@ def main():
     print(f"{'TOTAL':<8} | {grand_files:<5} | {grand_rows:<12,d} | {grand_consumers:<10,d} | {grand_paying:<9,d} | Rs. {grand_paid_cr:>8.2f} Cr | Rs. {grand_ca_cr:>13.2f} Cr | Rs. {grand_out_cr:>11.2f} Cr")
     print("=" * len(header_line))
 
-    # 1. Save DISCOM Summary CSV
+    # 1. Save DISCOM Summary CSV with explicit Grand Total
     discom_csv_path = os.path.join(args.output_dir, "discom_summary_092026.csv")
     with open(discom_csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=[
@@ -400,7 +441,6 @@ def main():
         ])
         writer.writeheader()
         writer.writerows(discom_csv_rows)
-        # Write total row
         writer.writerow({
             "DISCOM": "TOTAL",
             "Total_Files": grand_files,
@@ -417,7 +457,7 @@ def main():
         })
     print(f"\n[Saved] DISCOM Summary CSV: {os.path.abspath(discom_csv_path)}")
 
-    # 2. Save Division Summary CSV (joined with Zone & Circle)
+    # 2. Save Division Summary CSV (joined with Zone & Circle) with explicit Grand Total
     division_records.sort(key=lambda x: (x["discom"], x["zone"], x["circle"], x["division_code"]))
     div_csv_path = os.path.join(args.output_dir, "division_summary_092026.csv")
     with open(div_csv_path, "w", newline="", encoding="utf-8") as f:
@@ -428,9 +468,25 @@ def main():
         ])
         writer.writeheader()
         writer.writerows(division_records)
+        writer.writerow({
+            "discom": "TOTAL",
+            "zone": "STATEWIDE",
+            "circle": "STATEWIDE",
+            "division_code": "ALL",
+            "division_name": "GRAND TOTAL",
+            "district": "STATEWIDE",
+            "file_name": "-",
+            "total_rows": grand_rows,
+            "matching_consumers": grand_consumers,
+            "paying_consumers": grand_paying,
+            "total_paid_amt": round(grand_paid_amt, 2),
+            "ca_consumers": grand_ca_cnt,
+            "current_assessment": round(grand_ca_amt, 2),
+            "total_outstanding": round(grand_out_amt, 2)
+        })
     print(f"[Saved] Division Summary CSV: {os.path.abspath(div_csv_path)}")
 
-    # 3. Save Multi-Dimensional Granular Dataset (for instant Streamlit slicing)
+    # 3. Save Multi-Dimensional Granular Dataset
     granular_records.sort(key=lambda x: (x["discom"], x["zone"], x["circle"], x["division_code"], x["supply_type"]))
     gran_csv_path = os.path.join(args.output_dir, "mri_hv_granular_092026.csv")
     with open(gran_csv_path, "w", newline="", encoding="utf-8") as f:

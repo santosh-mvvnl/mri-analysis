@@ -16,14 +16,15 @@ flowchart TD
     B --> C["Worker Process: Gzip In-Memory Stream"]
     C --> D["RFC 4180 CSV Reader Engine"]
     D --> E{"Filter Condition Evaluation"}
-    E -- "OPR_FLG == 'Y' AND<br/>LOAD >= 5.0 AND<br/>BILL_CYC_CD in ('MRI', 'HV')" --> F["Extract Metrics:<br/>TOTAL_PAY_AMT<br/>CURRENT_ASSESSMENT (INF_BILL=='N' & 0<=CA<=LOAD*10k)<br/>TOTAL_OUTSTANDING<br/>Group by (Supply Type, Load Cat, Con Status)"]
+    E -- "OPR_FLG == 'Y' AND<br/>LOAD >= 5.0 AND<br/>BILL_CYC_CD in ('MRI', 'HV')" --> F["Extract Metrics:<br/>TOTAL_PAY_AMT<br/>CURRENT_ASSESSMENT (INF_BILL=='N' & 0<=CA<=LOAD*10k)<br/>TOTAL_OUTSTANDING<br/>Export 161-Col Consumer Dossiers"]
     E -- "Does not meet criteria" --> G["Discard Record"]
     F --> H["Per-File Aggregates + Multi-Dim Slices"]
     H --> I["Collector & Hierarchy Join"]
-    I --> J["DISCOM Summary CSV<br/>(output/discom_summary_092026.csv)"]
-    I --> K["Division Hierarchy CSV<br/>(output/division_summary_092026.csv)"]
+    I --> J["DISCOM Summary CSV (Grand Total)<br/>(output/discom_summary_092026.csv)"]
+    I --> K["Division Hierarchy CSV (Grand Total)<br/>(output/division_summary_092026.csv)"]
     I --> L["Granular Multi-Dim CSV<br/>(output/mri_hv_granular_092026.csv)"]
-    J & K & L --> M1["Streamlit Interactive Dashboard<br/>(dashboard.py)"]
+    I --> M2["Division Dossiers (161 Columns)<br/>(output/consumer_dossiers/*.csv.gz)"]
+    J & K & L & M2 --> N["Streamlit Interactive Dashboard<br/>(dashboard.py with Dropdown Filters)"]
 ```
 
 ---
@@ -35,25 +36,23 @@ flowchart TD
 - **Key Functions**:
   - `load_division_mapping(mapping_path)`: Reads sheet `Major Divisions` from `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx`.
   - `parse_division_code(file_name)`: Regex extraction of Division Code (`DIV...`).
-  - `get_load_category(load_val)`: Classifies into `5 to 9 kW`, `Above 9 to 50 kW`, and `Above 50 kW`.
   - `process_file(args_tuple)`: Streams `.csv.gz` through `gzip.open` and `csv.reader`. Applies:
-    - `OPR_FLG == 'Y'`
-    - `LOAD >= 5.0`
-    - `BILL_CYC_CD in ('MRI', 'HV')`
-    - Paid Amount = `TOTAL_PAY_AMT`
+    - `OPR_FLG == 'Y'`, `LOAD >= 5.0`, `BILL_CYC_CD in ('MRI', 'HV')`.
+    - Paid Amount = `TOTAL_PAY_AMT`.
     - Current Assessment: Normal bills only (`INF_BILL == 'N'`), $0 \le \text{CA} \le \text{LOAD} \times 10,000$ ₹/Month.
     - Total Outstanding = `TOTAL_OUTSTANDING`.
-    - Generates multi-dimensional slices by `(supply_type, load_category, con_status)`.
-  - `main()`: Scans DISCOM directories, runs parallel workers, merges hierarchy, and writes 3 summary CSV outputs.
+    - Multi-dimensional slices by `(supply_type, load_category, con_status)`.
+    - **Consumer Dossier Generator**: Writes complete 161-column records to `output/consumer_dossiers/<div_code>_consumers.csv.gz`.
+  - `main()`: Scans DISCOM directories, runs parallel workers, merges hierarchy, and writes 3 summary CSV outputs + division dossier files.
 
 #### 2.2 `dashboard.py`
-- **Role**: Streamlit-based interactive web dashboard for real-time visualization and filtering.
+- **Role**: Streamlit-based interactive web dashboard for real-time visualization, filtering, and export.
 - **Key Features**:
-  - **Cascading Administrative Filters**: `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
-  - **Commercial & Technical Filters**: `SUPPLY_TYPE`, `LOAD CATEGORY`, and `CON_STATUS`.
-  - **Dynamic KPI Cards**: Instantaneous state-level and filtered re-computation of consumers, collections, assessments, and arrears.
-  - **Visual Charts**: Plotly bar charts and pie charts for DISCOM financial comparisons and load distributions.
-  - **One-Click Export**: Download filtered division hierarchies and slices directly to CSV.
+  - **Cascading Dropdown Filters**: Clean single-select dropdowns for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
+  - **Categorical Dropdown Filters**: `LOAD CATEGORY`, `SUPPLY TYPE`, and `CON_STATUS`.
+  - **Explicit Grand Total Rows**: In all summary and breakdown tables with dynamic recalculation.
+  - **One-Click Superset Dossier Downloads**: Download any division's full 161-column consumer dataset directly as a CSV.
+  - **High Visual Readability**: Custom typography, right-aligned numbers with commas, and high-contrast KPI cards.
 
 ---
 
@@ -69,17 +68,10 @@ pip install -r requirements.txt
 ```
 
 #### 3.2 Running the Extraction Engine
-To execute the multi-core analysis across all DISCOM files:
+To execute the multi-core analysis across all DISCOM files and generate dossiers:
 ```powershell
 python mri_discom_analyzer.py
 ```
-
-Optional flags:
-- `--input-dir "D:\Master Data\092026"` : Customize master data input folder.
-- `--output-dir "output"` : Destination folder for generated summary CSVs.
-- `--mapping-file "D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"` : Path to division mapping file.
-- `--workers 14` : Number of CPU workers for parallelization.
-- `--rate-per-kw 10000.0` : Maximum assessment rate in ₹/kW/Month (default: ₹10,000).
 
 #### 3.3 Running the Interactive Dashboard
 Launch the interactive dashboard with:

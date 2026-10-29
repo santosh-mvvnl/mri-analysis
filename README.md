@@ -17,6 +17,7 @@ It focuses on consumers on **`MRI`** and **`HV`** billing cycles with contracted
 - **`CURRENT_ASSESSMENT`**: Retains normal bills (`INF_BILL == 'N'`) and applies dynamic load-based physical limit ($0 \le \text{CA} \le \text{LOAD} \times ₹10,000$).
 - **`TOTAL_OUTSTANDING`**: Cumulative arrears and dues balance.
 - **Administrative Hierarchy**: Mapped to Zone, Circle, Division, and District via `Major Divisions`.
+- **161-Column Superset Dossiers**: Raw 154 columns + 7 administrative attributes partitioned per division for one-click audit download.
 
 ---
 
@@ -29,7 +30,7 @@ It focuses on consumers on **`MRI`** and **`HV`** billing cycles with contracted
 | **MVVNL** | 169 | 12,687,766 | 215,848 | 151,014 | 70.0% | ₹ 479.30 Cr | ₹ 495.49 Cr | ₹ 4,582.45 Cr |
 | **PuVVNL** | 144 | 13,949,898 | 151,722 | 108,843 | 71.7% | ₹ 380.03 Cr | ₹ 401.73 Cr | ₹ 6,434.19 Cr |
 | **PVVNL** | 168 | 10,174,482 | 377,697 | 285,085 | 75.5% | ₹ 1,081.88 Cr | ₹ 1,129.52 Cr | ₹ 4,416.47 Cr |
-| **TOTAL** | **615** | **46,613,775** | **895,127** | **651,610** | **72.8%** | **₹ 2,479.14 Cr** | **₹ 2,623.58 Cr** | **₹ 24,835.13 Cr** |
+| **GRAND TOTAL** | **615** | **46,613,775** | **895,127** | **651,610** | **72.8%** | **₹ 2,479.14 Cr** | **₹ 2,623.58 Cr** | **₹ 24,835.13 Cr** |
 
 ---
 
@@ -45,11 +46,11 @@ Or run:
 python -m streamlit run dashboard.py
 ```
 
-### 2. Dashboard Interactive Filters
-- **Administrative Hierarchy**: Cascading multi-select for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
-- **Load Slicing**: Categorical (`5 to 9 kW`, `Above 9 to 50 kW`, `Above 50 kW`).
-- **Commercial Slicing**: Filter by `SUPPLY_TYPE` (e.g., Domestic, Commercial, Industrial, HV).
-- **Operational Slicing**: Filter by `CON_STATUS` (`IN SERVICE`, `TD`, `TD >6 MONTHS`).
+### 2. Dashboard Features
+- **Dropdown Navigation**: Single-select dropdowns for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
+- **Dynamic Grand Totals**: Explicit Grand Total rows across all summary, division, load, and tariff tables.
+- **Superset Consumer Dossiers**: Select any division to instantly download the complete 161-column CSV dossier.
+- **Enhanced Readability**: Standard comma-separated counts, dual currency display, and high-contrast typography.
 
 ### 3. Re-run Multi-Core Extraction
 ```powershell
@@ -59,6 +60,7 @@ This updates:
 - `output/discom_summary_092026.csv`
 - `output/division_summary_092026.csv`
 - `output/mri_hv_granular_092026.csv`
+- `output/consumer_dossiers/<div_code>_consumers.csv.gz`
 
 ---
 

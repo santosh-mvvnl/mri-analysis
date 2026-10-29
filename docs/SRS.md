@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 ## MRI & High-Voltage (HV) Master Billing Analysis System
 
-**Document Version:** 2.0.0  
+**Document Version:** 2.1.0  
 **Effective Date:** 29-October-2026  
 **Author / Stakeholder:** santosh-mvvnl  
 **Applicable Discoms:** DVVNL, KESCO, MVVNL, PuVVNL, PVVNL  
@@ -13,10 +13,10 @@
 ### 1. Introduction & Executive Summary
 
 #### 1.1 Purpose
-The purpose of this document is to specify the functional and technical requirements for the **MRI & High-Voltage (HV) Master Billing Analysis System**. The system ingests, validates, filters, and summarizes monthly master billing records across all five electricity distribution companies (DISCOMs) of Uttar Pradesh to isolate consumers on **`MRI`** and **`HV`** billing cycles with contracted load of 5 kW and above, calculating authentic collections, sanitized current assessments, and total outstanding dues, joined with administrative hierarchy (Zone, Circle, Division) and supporting multi-dimensional filtering (`LOAD`, `SUPPLY_TYPE`, `CON_STATUS`).
+The purpose of this document is to specify the functional and technical requirements for the **MRI & High-Voltage (HV) Master Billing Analysis System**. The system ingests, validates, filters, and summarizes monthly master billing records across all five electricity distribution companies (DISCOMs) of Uttar Pradesh to isolate consumers on **`MRI`** and **`HV`** billing cycles with contracted load of 5 kW and above, calculating authentic collections, sanitized current assessments, and total outstanding dues. The system joins data with the official administrative hierarchy (Zone, Circle, Division), provides cascading dropdown navigation, dynamically generates Grand Totals across all tables, enforces high visual readability, and exports complete 161-column superset consumer dossiers for division-level auditing.
 
 #### 1.2 Scope
-The scope encompasses all 615 division-level master billing datasets (`.csv.gz` files) for the billing cycle of September 2026 (`092026`). The pipeline performs parallel stream decompression, RFC 4180 compliant parsing, criteria-based filtering, and three-tier aggregation (DISCOM-level, Division-level with Zone/Circle hierarchy, and Granular slice dataset) with zero synthetic data generation.
+The scope encompasses all 615 division-level master billing datasets (`.csv.gz` files) for the billing cycle of September 2026 (`092026`). The pipeline performs parallel stream decompression, RFC 4180 compliant parsing, criteria-based filtering, and multi-tier aggregation with zero synthetic data generation.
 
 ---
 
@@ -34,33 +34,35 @@ The system strictly executes the following business rules:
 | **BR-06** | Assessment Outlier Filter | `CURRENT_ASSESSMENT` | $0.0 \le \text{CURRENT\_ASSESSMENT} \le \text{LOAD} \times 10,000$ | Exclude negative adjustments ($< 0$) and values exceeding consumer load $\times$ ₹10,000/kW/Month. |
 | **BR-07** | Total Outstanding Arrears | `TOTAL_OUTSTANDING` | Authentic Numeric Balance | Cumulative outstanding balance across matching consumers. |
 | **BR-08** | Hierarchy Mapping | `DIV_CODE` | Join with `Major Divisions` | Map division codes to `Zone Name`, `Circle Name`, `Division Name`, `DISCOM`, and `District`. |
+| **BR-09** | Superset Consumer Dossier | All 154 Raw Cols + 7 Mapped | 161 Columns Export | Export division-level dossiers for instant audit and verification. |
 
 ---
 
 ### 3. Functional Requirements
 
-#### 3.1 Multi-DISCOM Dataset Discovery & Ingestion
-- **FR-1.1**: Dynamically discover and process all 615 compressed archives across `DVVNL`, `KESCO`, `MVVNL`, `PuVVNL`, and `PVVNL`.
-- **FR-1.2**: Ingest division hierarchy mapping from `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx` (Sheet: `Major Divisions`).
-- **FR-1.3**: Stream through archives using `gzip.open` and standard RFC 4180 parsing (`csv.reader`) across 14 parallel worker processes.
+#### 3.1 Dropdown Navigation & Cascading Filters
+- **FR-1.1**: Provide clean dropdown selectors (`st.selectbox`) with `"All ..."` defaults for:
+  - `DISCOM` (`All DISCOMs` + utilities)
+  - `ZONE` (cascading from selected DISCOM)
+  - `CIRCLE` (cascading from selected Zone)
+  - `DIVISION` (cascading from selected Circle)
+  - `LOAD CATEGORY` (`All Load Categories`, `5 to 9 kW`, `Above 9 to 50 kW`, `Above 50 kW`)
+  - `SUPPLY TYPE` (`All Supply Types` + individual tariffs)
+  - `CON_STATUS` (`All Statuses`, `IN SERVICE`, `TD`, `TD >6 MONTHS`)
 
-#### 3.2 Metric Computation & Multi-Dimensional Slicing
-- **FR-2.1**: Extract core financial metrics: `TOTAL_PAY_AMT`, sanitized `CURRENT_ASSESSMENT`, and `TOTAL_OUTSTANDING`.
-- **FR-2.2**: Generate multi-dimensional granular slices grouped by:
-  - Administrative: `DISCOM`, `ZONE`, `CIRCLE`, `DIVISION_CODE`, `DIVISION_NAME`, `DISTRICT`
-  - Commercial: `SUPPLY_TYPE`
-  - Technical: `LOAD_CATEGORY` (`5 to 9 kW`, `Above 9 to 50 kW`, `Above 50 kW`)
-  - Operational: `CON_STATUS` (`IN SERVICE`, `TD`, `TD >6 MONTHS`, etc.)
+#### 3.2 Dynamic Grand Total Calculation
+- **FR-2.1**: Every summary table (DISCOM summary, Division hierarchy, Load category, Supply type, Connection status) must compute and append an explicit **Grand Total** row at the bottom.
+- **FR-2.2**: The Grand Total row must dynamically update whenever dropdown filters are changed.
 
-#### 3.3 Reporting & Interactive Dashboard
-- **FR-3.1**: Export DISCOM-level summary to `output/discom_summary_092026.csv`.
-- **FR-3.2**: Export Division-level hierarchy summary to `output/division_summary_092026.csv`.
-- **FR-3.3**: Export Granular Multi-Dimensional dataset to `output/mri_hv_granular_092026.csv`.
-- **FR-3.4**: Interactive Streamlit Dashboard (`dashboard.py`) providing:
-  - Cascading administrative filters (`DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`)
-  - Categorical filters for `LOAD CATEGORY`, `SUPPLY_TYPE`, and `CON_STATUS`
-  - Dynamic KPI cards and multi-dimensional financial charts
-  - One-click filtered CSV export
+#### 3.3 Superset Consumer Dossier Downloads
+- **FR-3.1**: Partition and persist division-level consumer lists under `output/consumer_dossiers/<div_code>_consumers.csv.gz`.
+- **FR-3.2**: Each consumer record shall contain the full 161-column superset (7 administrative hierarchy columns + 154 raw master billing columns).
+- **FR-3.3**: Provide one-click division dossier downloads in the dashboard.
+
+#### 3.4 Visual Readability & Typography
+- **FR-4.1**: Standard comma grouping for all integer metrics (e.g. `108,805`).
+- **FR-4.2**: Dual financial metrics showing exact values and ₹ Crores (`₹ 418.46 Cr`).
+- **FR-4.3**: Custom CSS for high-contrast typography, generous cell padding, and right-aligned numerical data.
 
 ---
 
@@ -73,4 +75,4 @@ The system strictly executes the following business rules:
 | **MVVNL** | 169 | 12,687,766 | 215,848 | 151,014 | 70.0% | ₹ 479.30 Cr | ₹ 495.49 Cr | ₹ 4,582.45 Cr |
 | **PuVVNL** | 144 | 13,949,898 | 151,722 | 108,843 | 71.7% | ₹ 380.03 Cr | ₹ 401.73 Cr | ₹ 6,434.19 Cr |
 | **PVVNL** | 168 | 10,174,482 | 377,697 | 285,085 | 75.5% | ₹ 1,081.88 Cr | ₹ 1,129.52 Cr | ₹ 4,416.47 Cr |
-| **TOTAL** | **615** | **46,613,775** | **895,127** | **651,610** | **72.8%** | **₹ 2,479.14 Cr** | **₹ 2,623.58 Cr** | **₹ 24,835.13 Cr** |
+| **GRAND TOTAL** | **615** | **46,613,775** | **895,127** | **651,610** | **72.8%** | **₹ 2,479.14 Cr** | **₹ 2,623.58 Cr** | **₹ 24,835.13 Cr** |
