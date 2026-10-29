@@ -3,9 +3,15 @@ import io
 import gzip
 import base64
 import html
+import textwrap
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+
+def render_html(raw_html: str):
+    """Cleanly renders raw HTML without markdown code-block interception."""
+    cleaned = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
+    st.html(cleaned)
 
 # ----------------- PAGE CONFIGURATION -----------------
 st.set_page_config(
@@ -16,7 +22,7 @@ st.set_page_config(
 )
 
 # ----------------- CUSTOM CSS FOR 100% VISIBILITY & READABILITY -----------------
-st.markdown("""
+render_html("""
 <style>
     /* Global Typography & Spacing */
     body, .stApp {
@@ -192,7 +198,7 @@ st.markdown("""
         padding: 8px 16px !important;
     }
 </style>
-""", unsafe_allow_html=True)
+""")
 
 # ----------------- DIRECTORIES & FILE PATHS -----------------
 BASE_DIR = os.path.dirname(__file__)
@@ -313,7 +319,7 @@ ca_cr = total_ca / 1e7
 outst_cr = total_outst / 1e7
 compliance_pct = (paying_consumers / total_consumers * 100) if total_consumers > 0 else 0.0
 
-st.markdown(f"""
+render_html(f"""
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 8px;">
     <div class="kpi-card">
         <div class="kpi-title">Matching Consumers (MRI & HV)</div>
@@ -348,7 +354,7 @@ st.markdown(f"""
         <div class="kpi-subtext">Full Sum: <b>₹ {total_outst:,.2f}</b></div>
     </div>
 </div>
-""", unsafe_allow_html=True)
+""")
 
 # ----------------- TABS NAVIGATION -----------------
 tab1, tab2, tab3, tab4 = st.tabs([
@@ -450,7 +456,7 @@ with tab1:
         </table>
     </div>
     """
-    st.markdown(discom_table_html, unsafe_allow_html=True)
+    render_html(discom_table_html)
 
     # DISCOM Comparison Charts
     c1, c2 = st.columns(2)
@@ -610,7 +616,7 @@ with tab2:
         </table>
     </div>
     """
-    st.markdown(div_table_html, unsafe_allow_html=True)
+    render_html(div_table_html)
 
     # Summary table export button
     st.markdown("---")
@@ -699,7 +705,7 @@ with tab3:
             </table>
         </div>
         """
-        st.markdown(load_table_html, unsafe_allow_html=True)
+        render_html(load_table_html)
 
     with col_b:
         st.write("##### 🔌 Connection Status (CON_STATUS) Breakdown:")
@@ -761,7 +767,7 @@ with tab3:
             </table>
         </div>
         """
-        st.markdown(cs_table_html, unsafe_allow_html=True)
+        render_html(cs_table_html)
 
     st.markdown("---")
     st.write("##### 🏭 Top Supply Types Breakdown (with Grand Total):")
@@ -828,7 +834,7 @@ with tab3:
         </table>
     </div>
     """
-    st.markdown(st_table_html, unsafe_allow_html=True)
+    render_html(st_table_html)
 
 # ----------------- TAB 4: EXTRACTION CRITERIA & METHODOLOGY -----------------
 with tab4:
