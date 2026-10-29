@@ -343,10 +343,17 @@ choices_load_cat = init_dim_choices("load_cat", load_cat_master)
 choices_supply_type = init_dim_choices("supply_type", supply_type_master)
 choices_status = init_dim_choices("con_status", status_master)
 
-def on_filter_checkbox_toggle(key_prefix, opt):
+def on_filter_checkbox_toggle(key_prefix, opt, is_searching, available_options, matching_options):
     widget_key = f"{key_prefix}_chk_{opt}"
     val = st.session_state.get(widget_key, True)
-    st.session_state[f"user_choices_{key_prefix}"][opt] = val
+    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
+    add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
+    if is_searching and not add_to_curr and val:
+        for o in available_options:
+            if o not in matching_options:
+                choice_dict[o] = False
+                st.session_state[f"{key_prefix}_chk_{o}"] = False
+    choice_dict[opt] = val
 
 def on_toggle_select_all(key_prefix, available_options):
     new_val = st.session_state.get(f"{key_prefix}_chk_select_all", True)
@@ -375,8 +382,9 @@ def on_toggle_search_results(key_prefix, matching_options, available_options):
 
 def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     """
-    Renders an openable dropdown filter with Excel-style AutoFilter search,
-    (Select All Search Results), Add current selection to filter, and adjacent option checkboxes.
+    Renders an openable dropdown filter with exact Excel AutoFilter mechanics:
+    search box at top, master (Select All) / (Select All Search Results),
+    Add current selection to filter, and individual option checkboxes (no push buttons).
     """
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
 
@@ -416,30 +424,7 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
             else:
                 matching_options = available_options
 
-            # 2. Quick Action Buttons (Select All / Clear All or Results)
-            b_c1, b_c2 = st.columns(2)
-            btn_all_label = "Select All" if not search_query else "Select Only Results"
-            btn_clr_label = "Clear All" if not search_query else "Clear Results"
-
-            if b_c1.button(btn_all_label, key=f"{key_prefix}_btn_all", use_container_width=True):
-                add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-                if search_query and not add_to_curr:
-                    for opt in available_options:
-                        if opt not in matching_options:
-                            choice_dict[opt] = False
-                            st.session_state[f"{key_prefix}_chk_{opt}"] = False
-                for opt in (matching_options if search_query else available_options):
-                    choice_dict[opt] = True
-                    st.session_state[f"{key_prefix}_chk_{opt}"] = True
-                st.rerun()
-
-            if b_c2.button(btn_clr_label, key=f"{key_prefix}_btn_clr", use_container_width=True):
-                for opt in (matching_options if search_query else available_options):
-                    choice_dict[opt] = False
-                    st.session_state[f"{key_prefix}_chk_{opt}"] = False
-                st.rerun()
-
-            # 3. Excel-style Special Checkboxes
+            # 2. Pure Excel-style Master Checkboxes (No Push Buttons)
             if search_query:
                 add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
                 all_matching_selected = (
@@ -476,7 +461,7 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
             st.markdown("<hr style='margin: 4px 0 8px 0; border: none; border-top: 1px solid #e2e8f0;'/>", unsafe_allow_html=True)
 
-            # 4. Scrollable Container for Matching Items
+            # 3. Scrollable Container for Matching Items
             container_height = 240 if len(matching_options) > 6 else min(200, max(80, len(matching_options) * 36))
             with st.container(height=container_height):
                 if not matching_options:
@@ -489,7 +474,7 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
                         str(opt),
                         key=widget_key,
                         on_change=on_filter_checkbox_toggle,
-                        args=(key_prefix, opt)
+                        args=(key_prefix, opt, bool(search_query), available_options, matching_options)
                     )
         else:
             st.caption("No options available for the current upstream selection.")
