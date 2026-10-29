@@ -388,6 +388,28 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     """
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
 
+    # Pre-render search query detection: auto-check search results on Enter and support incremental addition
+    current_search = st.session_state.get(f"{key_prefix}_search_box", "").strip()
+    last_search_key = f"{key_prefix}_last_search"
+    last_search = st.session_state.get(last_search_key, "")
+
+    if current_search and current_search != last_search:
+        matching_now = [opt for opt in available_options if current_search.lower() in str(opt).lower()]
+        add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
+        if not add_to_curr:
+            for opt in available_options:
+                if opt not in matching_now:
+                    choice_dict[opt] = False
+                    st.session_state[f"{key_prefix}_chk_{opt}"] = False
+        for opt in matching_now:
+            choice_dict[opt] = True
+            st.session_state[f"{key_prefix}_chk_{opt}"] = True
+        st.session_state[f"{key_prefix}_chk_all_results"] = True
+        st.session_state[last_search_key] = current_search
+        st.session_state[f"{key_prefix}_chk_add_to_filter"] = False
+    elif not current_search and last_search:
+        st.session_state[last_search_key] = ""
+
     # Identify active items among currently available options in scope
     active_selected = [opt for opt in available_options if choice_dict.get(opt, True)]
     total = len(available_options)
