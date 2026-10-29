@@ -1,12 +1,12 @@
 # Software Requirements Specification (SRS)
 ## MRI & High-Voltage (HV) Master Billing Analysis System
 
-**Document Version:** 2.3.0  
+**Document Version:** 2.4.0  
 **Effective Date:** 29-October-2026  
 **Author / Stakeholder:** santosh-mvvnl  
 **Applicable Discoms:** DVVNL, KESCO, MVVNL, PuVVNL, PVVNL  
 **Base Source Directory:** `D:\Master Data\092026`  
-**Division Hierarchy Mapping:** `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx` (`Major Divisions`)
+**Division Hierarchy Mapping:** `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx` (`Major Divisions` & `All Div as per Billed Oct-25`) + Numeric Prefix Hierarchy Resolution Engine
 
 ---
 
@@ -33,7 +33,7 @@ The system strictly executes the following business rules:
 | **BR-05** | Infructuous Exclusions | `INF_BILL` | Retain only `INF_BILL == 'N'` | Exclude non-standard/infructuous bills (`INF_BILL != 'N'`) from assessment aggregation. |
 | **BR-06** | Assessment Outlier Filter | `CURRENT_ASSESSMENT` | $0.0 \le \text{CURRENT\_ASSESSMENT} \le \text{LOAD} \times 10,000$ | Exclude negative adjustments ($< 0$) and values exceeding consumer load $\times$ ₹10,000/kW/Month. |
 | **BR-07** | Total Outstanding Arrears | `TOTAL_OUTSTANDING` | Authentic Numeric Balance | Cumulative outstanding balance across matching consumers. |
-| **BR-08** | Hierarchy Mapping | `DIV_CODE` | Join with `Major Divisions` | Map division codes to `Zone Name`, `Circle Name`, `Division Name`, `DISCOM`, and `District`. |
+| **BR-08** | Hierarchy Mapping & Prefix Evaluation | `DIV_CODE` | Join with `Major Divisions` / `Oct-25 Billed` + Prefix Fallback | Map division codes to Zone, Circle, Division, and DISCOM. If unmapped: evaluate DISCOM from 1st digit (`1`=PVVNL, `2`=DVVNL, `3`=MVVNL, `4`=PuVVNL, `5`=KESCO), Zone from first 2 digits (`d2`), Circle from first 4 digits (`d4`), and keep Division Code as Division Name. Normalize `PUVNL` to `PuVVNL`. |
 | **BR-09** | Superset Consumer Dossier | All 154 Raw Cols + 7 Mapped | 161 Columns Export | Export division-level, DISCOM-level, category-level, and statewide dossiers for instant audit and verification. |
 | **BR-10** | Strict 1:1 Metric Count Parity | In-Table Download Hyperlinks | Direct Browser Download | Every clickable cell downloads strictly the exact subset of consumers for that metric (e.g. paying consumers download strictly paying accounts, matching downloads matching accounts). |
 
@@ -41,16 +41,18 @@ The system strictly executes the following business rules:
 
 ### 3. Functional Requirements
 
-#### 3.1 Dropdown Navigation & Cascading Filters
-- **FR-1.1**: Provide clean dropdown selectors (`st.selectbox`) with `"All ..."` defaults for:
-  - `DISCOM` (`All DISCOMs` + utilities)
-  - `ZONE` (cascading from selected DISCOM)
-  - `CIRCLE` (cascading from selected Zone)
-  - `DIVISION` (cascading from selected Circle)
-  - `LOAD CATEGORY` (`All Load Categories`, `5 to 9 kW`, `Above 9 to 50 kW`, `Above 50 kW`)
-  - `SUPPLY TYPE` (`All Supply Types` + individual tariffs)
-  - `CON_STATUS` (`All Statuses`, `IN SERVICE`, `TD`, `TD >6 MONTHS`)
-- **FR-1.2**: One-click "Reset All Filters" button to immediately restore the statewide view.
+#### 3.1 Contextual Dropdown Filters with Adjacent Checkboxes & Hierarchical Cascading
+- **FR-1.1**: Dropdown filters with adjacent checkboxes, default all checked (`value=True`), and bulk "Select All" / "Clear All" controls for:
+  - `DISCOM` (`DVVNL`, `KESCO`, `MVVNL`, `PuVVNL`, `PVVNL`)
+  - `ZONE` (cascading from selected DISCOMs while preserving user choice memory)
+  - `CIRCLE` (cascading from selected Zones while preserving user choice memory)
+  - `DIVISION` (cascading from selected Circles while preserving user choice memory)
+  - `LOAD CATEGORY` (`5 to 9 kW`, `Above 9 to 50 kW`, `Above 50 kW`)
+  - `SUPPLY TYPE` (individual tariffs)
+  - `CON_STATUS` (`IN SERVICE`, `TD`, `TD >6 MONTHS`, etc.)
+- **FR-1.2**: Independent Filter State Isolation: "Select All" and "Clear All" buttons operate strictly within their individual dropdown container without resetting or affecting any other filter.
+- **FR-1.3**: One-click "Reset All Filters" button dedicated exclusively to restoring the statewide view across all dimensions simultaneously.
+- **FR-1.4**: Instant Live Feedback: Badge counts on filter popover buttons update immediately upon toggling any checkbox.
 
 #### 3.2 Dynamic Grand Total Calculation
 - **FR-2.1**: Every summary table (DISCOM aggregate, Division hierarchy, Load category, Supply type, Connection status) must feature an explicit, bold, highlighted **Grand Total** row at the bottom.

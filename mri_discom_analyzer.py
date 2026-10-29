@@ -37,28 +37,151 @@ DEFAULT_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xl
 DISCOMS = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 DEFAULT_RATE_PER_KW = 10000.0  # Rs. 10,000 / kW / Month
 
+def normalize_discom(d: str) -> str:
+    """Normalize DISCOM names across variants (e.g. PUVNL -> PuVVNL)."""
+    s = str(d).strip()
+    if s.upper() in ("PUVNL", "PUVVNL"):
+        return "PuVVNL"
+    return s
+
 def load_division_mapping(mapping_path: str):
-    """Load division mapping from Excel sheet 'Major Divisions'."""
+    """
+    Load division mapping from Excel sheets and reference hierarchies.
+    Builds explicit division mappings and numeric prefix evaluators:
+    - 1st digit -> DISCOM Name (1->PVVNL, 2->DVVNL, 3->MVVNL, 4->PuVVNL, 5->KESCO)
+    - 1st 2 digits -> Zone Name
+    - 1st 4 digits -> Circle Name
+    """
     div_map = {}
+    combined_refs = []
+
+    # 1. Sheet 'Major Divisions'
     if os.path.exists(mapping_path):
         try:
-            df = pd.read_excel(mapping_path, sheet_name="Major Divisions")
-            for _, row in df.iterrows():
+            df1 = pd.read_excel(mapping_path, sheet_name="Major Divisions")
+            for _, row in df1.iterrows():
                 code = str(row.get("Div_Code", "")).strip().upper()
                 if code:
+                    discom_val = normalize_discom(row.get("DISCOM", ""))
                     div_map[code] = {
                         "division_name": str(row.get("Division Name", "")).strip(),
                         "circle": str(row.get("Circle Name", "")).strip(),
                         "zone": str(row.get("Zone Name", "")).strip(),
-                        "discom": str(row.get("DISCOM", "")).strip(),
+                        "discom": discom_val,
                         "district": str(row.get("District", "")).strip()
                     }
+                    combined_refs.append({
+                        "code": code,
+                        "circle": str(row.get("Circle Name", "")).strip(),
+                        "zone": str(row.get("Zone Name", "")).strip(),
+                        "discom": discom_val
+                    })
             print(f"[Loaded] {len(div_map)} division records from {mapping_path} (Major Divisions)")
         except Exception as e:
-            print(f"[Warning] Could not load division mapping file: {e}", file=sys.stderr)
+            print(f"[Warning] Could not load Major Divisions: {e}", file=sys.stderr)
+
+        # 2. Sheet 'All Div as per Billed Oct-25'
+        try:
+            df2 = pd.read_excel(mapping_path, sheet_name="All Div as per Billed Oct-25")
+            for _, row in df2.iterrows():
+                code = str(row.get("DIV_CODE", "")).strip().upper()
+                if code:
+                    discom_val = normalize_discom(row.get("DISCOM", ""))
+                    combined_refs.append({
+                        "code": code,
+                        "circle": str(row.get("CIRCLE_NAME", "")).strip(),
+                        "zone": str(row.get("ZONE_NAME", "")).strip(),
+                        "discom": discom_val
+                    })
+                    if code not in div_map:
+                        div_map[code] = {
+                            "division_name": str(row.get("DIV_NAME", "")).strip() or code,
+                            "circle": str(row.get("CIRCLE_NAME", "")).strip(),
+                            "zone": str(row.get("ZONE_NAME", "")).strip(),
+                            "discom": discom_val,
+                            "district": "Others"
+                        }
+            print(f"[Loaded] Total {len(div_map)} division records after incorporating 'All Div as per Billed Oct-25'")
+        except Exception as e:
+            print(f"[Warning] Could not load All Div as per Billed Oct-25: {e}", file=sys.stderr)
     else:
         print(f"[Warning] Division mapping file not found at {mapping_path}", file=sys.stderr)
-    return div_map
+
+    # 3. Supplemental hierarchy from TMP_HIR - Copy.xlsx if available
+    tmp_hir_path = r"D:\Division Name Mapping\TMP_HIR - Copy.xlsx"
+    if os.path.exists(tmp_hir_path):
+        try:
+            df3 = pd.read_excel(tmp_hir_path, sheet_name="all")
+            for _, row in df3.iterrows():
+                code = str(row.get("DIV_SP_ID", "")).strip().upper()
+                if code:
+                    discom_val = normalize_discom(row.get("DISCOM", ""))
+                    combined_refs.append({
+                        "code": code,
+                        "circle": str(row.get("CIRCLE_NAME", "")).strip(),
+                        "zone": str(row.get("ZONE_NAME", "")).strip(),
+                        "discom": discom_val
+                    })
+        except Exception as e:
+            print(f"[Warning] Could not load TMP_HIR: {e}", file=sys.stderr)
+
+    # Build numeric prefix evaluators
+    d1_to_discom = {'1': 'PVVNL', '2': 'DVVNL', '3': 'MVVNL', '4': 'PuVVNL', '5': 'KESCO'}
+    d2_to_zone = {}
+    d4_to_circle = {}
+
+    if combined_refs:
+        ref_df = pd.DataFrame(combined_refs).dropna().drop_duplicates()
+        ref_df['num'] = ref_df['code'].astype(str).str.extract(r'(\d+)')
+        ref_df['d1'] = ref_df['num'].str[:1]
+        ref_df['d2'] = ref_df['num'].str[:2]
+        ref_df['d4'] = ref_df['num'].str[:4]
+
+        # Mode mappings for d2 (Zone) and d4 (Circle)
+        d2_to_zone = ref_df.groupby('d2')['zone'].agg(lambda x: x.mode()[0] if not x.empty else "").to_dict()
+        d4_to_circle = ref_df.groupby('d4')['circle'].agg(lambda x: x.mode()[0] if not x.empty else "").to_dict()
+
+    evaluators = {
+        "d1_to_discom": d1_to_discom,
+        "d2_to_zone": d2_to_zone,
+        "d4_to_circle": d4_to_circle
+    }
+    return div_map, evaluators
+
+def resolve_division_info(dcode: str, discom_fallback: str, div_mapping: dict, evaluators: dict) -> dict:
+    """
+    Resolves division hierarchy. If unmapped in explicit records:
+    - DISCOM Name: evaluated from 1st numeric digit (1->PVVNL, 2->DVVNL, 3->MVVNL, 4->PuVVNL, 5->KESCO)
+    - Zone Name: evaluated from first two numeric digits
+    - Circle Name: evaluated from first four numeric digits
+    - Division Name: keeps the Division Code as Division Name
+    """
+    if dcode in div_mapping:
+        info = dict(div_mapping[dcode])
+        info["discom"] = normalize_discom(info["discom"])
+        return info
+
+    digits = "".join(filter(str.isdigit, dcode))
+    d1 = digits[:1]
+    d2 = digits[:2]
+    d4 = digits[:4]
+
+    d1_map = evaluators.get("d1_to_discom", {})
+    d2_map = evaluators.get("d2_to_zone", {})
+    d4_map = evaluators.get("d4_to_circle", {})
+
+    discom_eval = normalize_discom(d1_map.get(d1, discom_fallback))
+    zone_eval = d2_map.get(d2, f"{discom_eval} Zone {d2}")
+    circle_eval = d4_map.get(d4, f"{discom_eval} Circle {d4}")
+    div_name_eval = dcode  # Keep Division code as Division name!
+
+    return {
+        "division_name": div_name_eval,
+        "circle": circle_eval,
+        "zone": zone_eval,
+        "discom": discom_eval,
+        "district": "Others"
+    }
 
 def parse_division_code(file_name: str) -> str:
     """Extract division code from file name, e.g. DVVNL_DIV211211_SEP_2026.csv.gz -> DIV211211."""
@@ -205,7 +328,7 @@ def process_file(args_tuple):
                                 
                                 # Save full row + hierarchy attributes for superset dossier
                                 hierarchy_prefix = [
-                                    discom,
+                                    div_info["discom"],
                                     div_info["zone"],
                                     div_info["circle"],
                                     div_code,
@@ -251,8 +374,8 @@ def main():
     dossiers_dir = os.path.join(args.output_dir, "consumer_dossiers")
     os.makedirs(dossiers_dir, exist_ok=True)
     
-    # 1. Load Division Mapping
-    div_mapping = load_division_mapping(args.mapping_file)
+    # 1. Load Division Mapping & Prefix Evaluators
+    div_mapping, evaluators = load_division_mapping(args.mapping_file)
 
     print(f"Scanning base directory: {args.input_dir}")
     print("Filter: OPR_FLG == 'Y', LOAD >= 5, BILL_CYC_CD in ('MRI', 'HV')")
@@ -290,19 +413,13 @@ def main():
     division_records = []
     granular_records = []
     
-    # Build task args with division mapping info
+    # Build task args with division mapping info and evaluated fallbacks
     task_args = []
     for f in all_files:
         fname = os.path.basename(f)
         dcode = parse_division_code(fname)
-        discom = os.path.basename(os.path.dirname(f))
-        dinfo = div_mapping.get(dcode, {
-            "division_name": f"{dcode} (Unmapped)",
-            "circle": f"{discom} Circle Others",
-            "zone": f"{discom} Zone Others",
-            "discom": discom,
-            "district": "Others"
-        })
+        discom_folder = os.path.basename(os.path.dirname(f))
+        dinfo = resolve_division_info(dcode, discom_folder, div_mapping, evaluators)
         task_args.append((f, args.rate_per_kw, dossiers_dir, dinfo))
     
     processed = 0
@@ -312,25 +429,20 @@ def main():
             (discom, div_code, file_name, rows, consumers, paying, paid_amt, 
              ca_cnt, ca_amt, tot_out_amt, file_slices) = future.result()
             
-            discom_stats[discom]["files_count"] += 1
-            discom_stats[discom]["total_rows"] += rows
-            discom_stats[discom]["matching_consumers"] += consumers
-            discom_stats[discom]["paying_consumers"] += paying
-            discom_stats[discom]["total_paid_amt"] += paid_amt
-            discom_stats[discom]["ca_consumers"] += ca_cnt
-            discom_stats[discom]["total_ca_amt"] += ca_amt
-            discom_stats[discom]["total_outstanding_amt"] += tot_out_amt
+            div_info = resolve_division_info(div_code, discom, div_mapping, evaluators)
+            actual_discom = div_info["discom"]
             
-            div_info = div_mapping.get(div_code, {
-                "division_name": f"{div_code} (Unmapped)",
-                "circle": f"{discom} Circle Others",
-                "zone": f"{discom} Zone Others",
-                "discom": discom,
-                "district": "Others"
-            })
+            discom_stats[actual_discom]["files_count"] += 1
+            discom_stats[actual_discom]["total_rows"] += rows
+            discom_stats[actual_discom]["matching_consumers"] += consumers
+            discom_stats[actual_discom]["paying_consumers"] += paying
+            discom_stats[actual_discom]["total_paid_amt"] += paid_amt
+            discom_stats[actual_discom]["ca_consumers"] += ca_cnt
+            discom_stats[actual_discom]["total_ca_amt"] += ca_amt
+            discom_stats[actual_discom]["total_outstanding_amt"] += tot_out_amt
             
             division_records.append({
-                "discom": discom,
+                "discom": actual_discom,
                 "zone": div_info["zone"],
                 "circle": div_info["circle"],
                 "division_code": div_code,
@@ -348,7 +460,7 @@ def main():
             
             for (st_val, load_cat, cs_val), s_vals in file_slices.items():
                 granular_records.append({
-                    "discom": discom,
+                    "discom": actual_discom,
                     "zone": div_info["zone"],
                     "circle": div_info["circle"],
                     "division_code": div_code,

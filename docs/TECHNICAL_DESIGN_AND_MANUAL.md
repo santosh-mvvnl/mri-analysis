@@ -3,7 +3,7 @@
 
 **Project:** MRI Analysis  
 **Repository Directory:** `D:\AG Project\MRI Analysis`  
-**Document Version:** 2.3.0  
+**Document Version:** 2.4.0  
 **Author:** santosh-mvvnl  
 
 ---
@@ -39,7 +39,9 @@ flowchart TD
 #### 2.1 `mri_discom_analyzer.py`
 - **Role**: Command-Line Interface (CLI) parallel data extraction engine.
 - **Key Functions**:
-  - `load_division_mapping(mapping_path)`: Reads sheet `Major Divisions` from `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx`.
+  - `load_division_mapping(mapping_path)`: Reads sheet `Major Divisions` and sheet `All Div as per Billed Oct-25` from `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx` and auxiliary sources. Builds prefix lookup maps (`d1_to_discom`, `d2_to_zone`, `d4_to_circle`).
+  - `resolve_division_info(div_code, ...)`: Resolves any unmapped division code using numeric prefix fallback rules (`d1` -> DISCOM, `d2` -> Zone, `d4` -> Circle) and retains `division_code` as `division_name`.
+  - `normalize_discom(discom_raw)`: Standardizes variant spellings (e.g. `PUVNL` -> `PuVVNL`).
   - `parse_division_code(file_name)`: Regex extraction of Division Code (`DIV...`).
   - `process_file(args_tuple)`: Streams `.csv.gz` through `gzip.open` and `csv.reader`. Applies:
     - `OPR_FLG == 'Y'`, `LOAD >= 5.0`, `BILL_CYC_CD in ('MRI', 'HV')`.
@@ -48,7 +50,7 @@ flowchart TD
     - Total Outstanding = `TOTAL_OUTSTANDING`.
     - Multi-dimensional slices by `(supply_type, load_category, con_status)`.
     - **Consumer Dossier Generator**: Writes complete 161-column records to `output/consumer_dossiers/<div_code>_consumers.csv.gz`.
-  - `build_consolidated_dossiers(dossiers_dir, division_records)`: Aggregates all 442 division dossiers into DISCOM-specific archives (`DVVNL_consumers.csv.gz`, etc.) and a statewide master archive (`ALL_UP_consumers.csv.gz`).
+  - `build_consolidated_dossiers(dossiers_dir, division_records)`: Aggregates all 615 division dossiers into DISCOM-specific archives (`DVVNL_consumers.csv.gz`, etc.) and a statewide master archive (`ALL_UP_consumers.csv.gz`).
   - `main()`: Orchestrates parallel ingestion, merges hierarchy, and writes 3 summary CSV outputs + division and consolidated dossiers.
 
 #### 2.2 `partition_dossiers_v2.py`
@@ -62,8 +64,13 @@ flowchart TD
 #### 2.3 `dashboard.py`
 - **Role**: Streamlit-based interactive web dashboard for real-time visualization, filtering, and export.
 - **Key Features**:
-  - **Cascading Dropdown Filters**: Clean single-select dropdowns for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
-  - **Categorical Dropdown Filters**: `LOAD CATEGORY`, `SUPPLY TYPE`, and `CON_STATUS`.
+  - **Hierarchical Cascading Checkbox Dropdowns**:
+    - Contextual dropdown filters with adjacent checkboxes for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
+    - All options checked by default (`value=True`).
+    - Dedicated "Select All" and "Clear All" controls operating with strict independent filter state isolation (never altering upstream/downstream selections).
+    - Preserves user choice memory (`st.session_state["user_choices_<dim>"]`) across upstream filter toggles.
+    - Instant live badge count updates on checkbox interactions.
+  - **Categorical Dropdown Filters**: `LOAD CATEGORY`, `SUPPLY TYPE`, and `CON_STATUS` with identical checkbox ergonomics.
   - **Strict 1:1 Metric Count In-Cell Hyperlinks**:
     - Clicking on "Paying Consumers", "Payment Compliance %", "Paid Realization (Cr)", or "Total Paid (Exact INR)" downloads strictly that exact count of paying accounts.
     - Clicking on "Matching Consumers" or hierarchy columns downloads strictly matching accounts.
@@ -74,7 +81,7 @@ flowchart TD
     - Dynamic KPI cards at the top dynamically link to the active scope's exact metric slices.
   - **Zero-Truncation Custom HTML Engine**:
     - Pure HTML tables with `white-space: nowrap !important;`, preventing ellipses or cell clipping.
-    - Right-aligned tabular numbers with comma formatting.
+    - Right-aligned tabular numbers with Indian comma formatting (`en-IN`).
     - Two rows of 3 spacious KPI cards with full Rupee subtotals.
   - **Static Serving Layer**: Utilizes `.streamlit/config.toml` (`[server] enableStaticServing = true`) and a local `static` directory junction pointing to `output/consumer_dossiers` to serve compressed files directly without browser memory bottlenecks.
 
