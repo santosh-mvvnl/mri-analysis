@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 ## MRI & High-Voltage (HV) Master Billing Analysis System
 
-**Document Version:** 2.4.0  
+**Document Version:** 2.5.0  
 **Effective Date:** 29-October-2026  
 **Author / Stakeholder:** santosh-mvvnl  
 **Applicable Discoms:** DVVNL, KESCO, MVVNL, PuVVNL, PVVNL  
@@ -53,6 +53,12 @@ The system strictly executes the following business rules:
 - **FR-1.2**: Independent Filter State Isolation: "Select All" and "Clear All" buttons operate strictly within their individual dropdown container without resetting or affecting any other filter.
 - **FR-1.3**: One-click "Reset All Filters" button dedicated exclusively to restoring the statewide view across all dimensions simultaneously.
 - **FR-1.4**: Instant Live Feedback: Badge counts on filter popover buttons update immediately upon toggling any checkbox.
+- **FR-1.5**: Microsoft Excel AutoFilter Search & Master Checkboxes:
+  - Top search text input (`st.text_input`) in every dropdown popover for instantaneous prefix/keyword matching across options.
+  - Dynamic `(Select All Search Results)` checkbox when searching, allowing 1-click toggling of filtered matches.
+  - `Add current selection to filter` checkbox option to either incrementally add search results or isolate them exclusively.
+  - Dynamic `(Select All)` checkbox when no search query is active.
+  - Strict preservation of independent filter state isolation across all 7 filters.
 
 #### 3.2 Dynamic Grand Total Calculation
 - **FR-2.1**: Every summary table (DISCOM aggregate, Division hierarchy, Load category, Supply type, Connection status) must feature an explicit, bold, highlighted **Grand Total** row at the bottom.

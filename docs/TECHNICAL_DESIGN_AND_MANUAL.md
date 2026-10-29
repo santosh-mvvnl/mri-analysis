@@ -3,7 +3,7 @@
 
 **Project:** MRI Analysis  
 **Repository Directory:** `D:\AG Project\MRI Analysis`  
-**Document Version:** 2.4.0  
+**Document Version:** 2.5.0  
 **Author:** santosh-mvvnl  
 
 ---
@@ -64,10 +64,14 @@ flowchart TD
 #### 2.3 `dashboard.py`
 - **Role**: Streamlit-based interactive web dashboard for real-time visualization, filtering, and export.
 - **Key Features**:
-  - **Hierarchical Cascading Checkbox Dropdowns**:
+  - **Hierarchical Cascading Checkbox Dropdowns with Excel AutoFilter**:
     - Contextual dropdown filters with adjacent checkboxes for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
     - All options checked by default (`value=True`).
-    - Dedicated "Select All" and "Clear All" controls operating with strict independent filter state isolation (never altering upstream/downstream selections).
+    - **Excel AutoFilter Search**: Integrated search input box at the top of each popover for real-time filtering of long option lists.
+    - **`(Select All Search Results)` Checkbox**: Toggles all matching search results in one click.
+    - **`Add current selection to filter` Checkbox**: Controls whether search selections are added incrementally to existing choices or replace them exclusively.
+    - **`(Select All)` Checkbox**: Shown when search query is empty to toggle all available options.
+    - Dedicated "Select All" / "Clear All" controls operating with strict independent filter state isolation (never altering upstream/downstream selections).
     - Preserves user choice memory (`st.session_state["user_choices_<dim>"]`) across upstream filter toggles.
     - Instant live badge count updates on checkbox interactions.
   - **Categorical Dropdown Filters**: `LOAD CATEGORY`, `SUPPLY TYPE`, and `CON_STATUS` with identical checkbox ergonomics.

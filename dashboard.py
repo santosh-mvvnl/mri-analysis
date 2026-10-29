@@ -337,10 +337,35 @@ def on_filter_checkbox_toggle(key_prefix, opt):
     val = st.session_state.get(widget_key, True)
     st.session_state[f"user_choices_{key_prefix}"][opt] = val
 
+def on_toggle_select_all(key_prefix, available_options):
+    new_val = st.session_state.get(f"{key_prefix}_chk_select_all", True)
+    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
+    for opt in available_options:
+        choice_dict[opt] = new_val
+        st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
+
+def on_toggle_search_results(key_prefix, matching_options, available_options):
+    new_val = st.session_state.get(f"{key_prefix}_chk_all_results", True)
+    add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", True)
+    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
+    if new_val:
+        if not add_to_curr:
+            for opt in available_options:
+                if opt not in matching_options:
+                    choice_dict[opt] = False
+                    st.session_state[f"{key_prefix}_chk_{opt}"] = False
+        for opt in matching_options:
+            choice_dict[opt] = True
+            st.session_state[f"{key_prefix}_chk_{opt}"] = True
+    else:
+        for opt in matching_options:
+            choice_dict[opt] = False
+            st.session_state[f"{key_prefix}_chk_{opt}"] = False
+
 def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     """
-    Renders an openable dropdown filter strictly presenting available_options derived from upstream selections,
-    while remembering and reflecting the user's last checked/unchecked choice for each option.
+    Renders an openable dropdown filter with Excel-style AutoFilter search,
+    (Select All Search Results), Add current selection to filter, and adjacent option checkboxes.
     """
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
 
@@ -367,32 +392,80 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     with st.popover(popover_label, use_container_width=True):
         st.markdown(f"**{label}**")
         if total > 0:
+            # 1. Search Box at the very top (Excel AutoFilter style)
+            search_query = st.text_input(
+                "Search",
+                key=f"{key_prefix}_search_box",
+                placeholder="🔍 Search...",
+                label_visibility="collapsed"
+            ).strip()
+
+            if search_query:
+                matching_options = [opt for opt in available_options if search_query.lower() in str(opt).lower()]
+            else:
+                matching_options = available_options
+
+            # 2. Quick Action Buttons (Select All / Clear All or Results)
             b_c1, b_c2 = st.columns(2)
-            if b_c1.button("Select All", key=f"{key_prefix}_btn_all", use_container_width=True):
-                for opt in available_options:
+            btn_all_label = "Select All" if not search_query else "Select Results"
+            btn_clr_label = "Clear All" if not search_query else "Clear Results"
+
+            if b_c1.button(btn_all_label, key=f"{key_prefix}_btn_all", use_container_width=True):
+                add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", True)
+                if search_query and not add_to_curr:
+                    for opt in available_options:
+                        if opt not in matching_options:
+                            choice_dict[opt] = False
+                            st.session_state[f"{key_prefix}_chk_{opt}"] = False
+                for opt in (matching_options if search_query else available_options):
                     choice_dict[opt] = True
                     st.session_state[f"{key_prefix}_chk_{opt}"] = True
                 st.rerun()
-            if b_c2.button("Clear All", key=f"{key_prefix}_btn_clr", use_container_width=True):
-                for opt in available_options:
+
+            if b_c2.button(btn_clr_label, key=f"{key_prefix}_btn_clr", use_container_width=True):
+                for opt in (matching_options if search_query else available_options):
                     choice_dict[opt] = False
                     st.session_state[f"{key_prefix}_chk_{opt}"] = False
                 st.rerun()
 
-            filter_text = ""
-            if total > 8:
-                filter_text = st.text_input(
-                    "Filter",
-                    key=f"{key_prefix}_search",
-                    placeholder="🔍 Type to filter list...",
-                    label_visibility="collapsed"
+            # 3. Excel-style Special Checkboxes
+            if search_query:
+                all_matching_selected = len(matching_options) > 0 and all(choice_dict.get(opt, True) for opt in matching_options)
+                st.session_state[f"{key_prefix}_chk_all_results"] = all_matching_selected
+
+                st.checkbox(
+                    f"(Select All Search Results) ({len(matching_options)})",
+                    key=f"{key_prefix}_chk_all_results",
+                    on_change=on_toggle_search_results,
+                    args=(key_prefix, matching_options, available_options)
                 )
 
-            visible_options = [opt for opt in available_options if filter_text.lower() in str(opt).lower()] if filter_text else available_options
+                if f"{key_prefix}_chk_add_to_filter" not in st.session_state:
+                    st.session_state[f"{key_prefix}_chk_add_to_filter"] = True
 
-            container_height = 240 if total > 6 else min(200, max(80, total * 38))
+                st.checkbox(
+                    "Add current selection to filter",
+                    key=f"{key_prefix}_chk_add_to_filter"
+                )
+            else:
+                all_selected = (n_sel == total and total > 0)
+                st.session_state[f"{key_prefix}_chk_select_all"] = all_selected
+
+                st.checkbox(
+                    f"(Select All) ({total})",
+                    key=f"{key_prefix}_chk_select_all",
+                    on_change=on_toggle_select_all,
+                    args=(key_prefix, available_options)
+                )
+
+            st.markdown("<hr style='margin: 4px 0 8px 0; border: none; border-top: 1px solid #e2e8f0;'/>", unsafe_allow_html=True)
+
+            # 4. Scrollable Container for Matching Items
+            container_height = 240 if len(matching_options) > 6 else min(200, max(80, len(matching_options) * 36))
             with st.container(height=container_height):
-                for opt in visible_options:
+                if not matching_options:
+                    st.caption(f"No results matching '{search_query}'.")
+                for opt in matching_options:
                     widget_key = f"{key_prefix}_chk_{opt}"
                     current_val = choice_dict.get(opt, True)
                     st.session_state[widget_key] = current_val
