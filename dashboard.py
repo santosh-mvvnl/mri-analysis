@@ -345,15 +345,27 @@ choices_status = init_dim_choices("con_status", status_master)
 
 def on_filter_checkbox_toggle(key_prefix, opt, is_searching, available_options, matching_options):
     widget_key = f"{key_prefix}_chk_{opt}"
-    val = st.session_state.get(widget_key, True)
+    val = st.session_state.get(widget_key, False)
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
     add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-    if is_searching and not add_to_curr and val:
-        for o in available_options:
-            if o not in matching_options:
-                choice_dict[o] = False
-                st.session_state[f"{key_prefix}_chk_{o}"] = False
-    choice_dict[opt] = val
+    committed = st.session_state.get(f"committed_base_{key_prefix}", set())
+    
+    if is_searching:
+        selected_in_search = {
+            o for o in matching_options 
+            if (st.session_state.get(f"{key_prefix}_chk_{o}", False) if o != opt else val)
+        }
+        if not add_to_curr:
+            for o in available_options:
+                choice_dict[o] = (o in selected_in_search)
+        else:
+            for o in available_options:
+                choice_dict[o] = (o in committed or o in selected_in_search)
+        st.session_state[f"{key_prefix}_chk_all_results"] = (
+            len(selected_in_search) == len(matching_options) and len(matching_options) > 0
+        )
+    else:
+        choice_dict[opt] = val
 
 def on_toggle_select_all(key_prefix, available_options):
     new_val = st.session_state.get(f"{key_prefix}_chk_select_all", True)
@@ -366,35 +378,38 @@ def on_toggle_add_to_filter(key_prefix, matching_options, available_options):
     new_val = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
     committed = st.session_state.get(f"committed_base_{key_prefix}", set())
+    chk_all = st.session_state.get(f"{key_prefix}_chk_all_results", False)
+    selected_in_search = set(matching_options) if chk_all else {
+        opt for opt in matching_options if st.session_state.get(f"{key_prefix}_chk_{opt}", False)
+    }
     if new_val:
         for opt in available_options:
-            val = (opt in committed or opt in matching_options)
-            choice_dict[opt] = val
-            st.session_state[f"{key_prefix}_chk_{opt}"] = val
+            choice_dict[opt] = (opt in committed or opt in selected_in_search)
     else:
         for opt in available_options:
-            val = (opt in matching_options)
-            choice_dict[opt] = val
-            st.session_state[f"{key_prefix}_chk_{opt}"] = val
+            choice_dict[opt] = (opt in selected_in_search)
 
 def on_toggle_search_results(key_prefix, matching_options, available_options):
     new_val = st.session_state.get(f"{key_prefix}_chk_all_results", False)
     add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
     committed = st.session_state.get(f"committed_base_{key_prefix}", set())
+    for opt in matching_options:
+        st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
     if new_val:
         if add_to_curr:
             for opt in available_options:
                 choice_dict[opt] = (opt in committed or opt in matching_options)
-                st.session_state[f"{key_prefix}_chk_{opt}"] = choice_dict[opt]
         else:
             for opt in available_options:
                 choice_dict[opt] = (opt in matching_options)
-                st.session_state[f"{key_prefix}_chk_{opt}"] = choice_dict[opt]
     else:
-        for opt in matching_options:
-            choice_dict[opt] = False
-            st.session_state[f"{key_prefix}_chk_{opt}"] = False
+        if add_to_curr:
+            for opt in available_options:
+                choice_dict[opt] = (opt in committed and opt not in matching_options)
+        else:
+            for opt in available_options:
+                choice_dict[opt] = False
 
 def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     """
@@ -409,7 +424,7 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
     if base_key not in st.session_state:
         st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
 
-    # Pre-render search query detection: auto-check search results on Enter and support incremental addition
+    # Pre-render search query detection: reset search results to UNCHECKED so user explicitly chooses
     current_search = st.session_state.get(f"{key_prefix}_search_box", "").strip()
     last_search_key = f"{key_prefix}_last_search"
     last_search = st.session_state.get(last_search_key, "")
@@ -418,22 +433,14 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
         # Snapshot previous active selection as committed base before switching queries
         st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
         matching_now = [opt for opt in available_options if current_search.lower() in str(opt).lower()]
-        add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-        committed = st.session_state[base_key]
-        if add_to_curr:
-            for opt in available_options:
-                choice_dict[opt] = (opt in committed or opt in matching_now)
-                st.session_state[f"{key_prefix}_chk_{opt}"] = choice_dict[opt]
-            st.session_state[base_key].update(matching_now)
-        else:
-            for opt in available_options:
-                choice_dict[opt] = (opt in matching_now)
-                st.session_state[f"{key_prefix}_chk_{opt}"] = choice_dict[opt]
-            st.session_state[base_key] = set(matching_now)
-        st.session_state[f"{key_prefix}_chk_all_results"] = True
-        st.session_state[last_search_key] = current_search
+        # Do NOT auto-check: search results start UNCHECKED
+        for opt in matching_now:
+            st.session_state[f"{key_prefix}_chk_{opt}"] = False
+        st.session_state[f"{key_prefix}_chk_all_results"] = False
         st.session_state[f"{key_prefix}_chk_add_to_filter"] = False
+        st.session_state[last_search_key] = current_search
     elif not current_search and last_search:
+        # Query cleared: snapshot current selection as committed base
         st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
         st.session_state[last_search_key] = ""
 
@@ -475,13 +482,8 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
             # 2. Pure Excel-style Master Checkboxes (No Push Buttons)
             if search_query:
-                add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-                all_matching_selected = (
-                    len(matching_options) > 0 and 
-                    all(choice_dict.get(opt, True) for opt in matching_options) and
-                    (n_sel == len(matching_options) or add_to_curr)
-                )
-                st.session_state[f"{key_prefix}_chk_all_results"] = all_matching_selected
+                if f"{key_prefix}_chk_all_results" not in st.session_state:
+                    st.session_state[f"{key_prefix}_chk_all_results"] = False
 
                 st.checkbox(
                     f"(Select All Search Results) ({len(matching_options)})",
@@ -512,21 +514,33 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
             st.markdown("<hr style='margin: 4px 0 8px 0; border: none; border-top: 1px solid #e2e8f0;'/>", unsafe_allow_html=True)
 
-            # 3. Scrollable Container for Matching Items
+            # 3. Scrollable Container for Options
             container_height = 240 if len(matching_options) > 6 else min(200, max(80, len(matching_options) * 36))
             with st.container(height=container_height):
-                if not matching_options:
-                    st.caption(f"No results matching '{search_query}'.")
-                for opt in matching_options:
-                    widget_key = f"{key_prefix}_chk_{opt}"
-                    current_val = choice_dict.get(opt, True)
-                    st.session_state[widget_key] = current_val
-                    st.checkbox(
-                        str(opt),
-                        key=widget_key,
-                        on_change=on_filter_checkbox_toggle,
-                        args=(key_prefix, opt, bool(search_query), available_options, matching_options)
-                    )
+                if search_query:
+                    if not matching_options:
+                        st.caption(f"No results matching '{search_query}'.")
+                    for opt in matching_options:
+                        widget_key = f"{key_prefix}_chk_{opt}"
+                        current_val = st.session_state.get(widget_key, False)
+                        st.session_state[widget_key] = current_val
+                        st.checkbox(
+                            str(opt),
+                            key=widget_key,
+                            on_change=on_filter_checkbox_toggle,
+                            args=(key_prefix, opt, True, available_options, matching_options)
+                        )
+                else:
+                    for opt in available_options:
+                        widget_key = f"{key_prefix}_chk_{opt}"
+                        current_val = choice_dict.get(opt, True)
+                        st.session_state[widget_key] = current_val
+                        st.checkbox(
+                            str(opt),
+                            key=widget_key,
+                            on_change=on_filter_checkbox_toggle,
+                            args=(key_prefix, opt, False, available_options, available_options)
+                        )
         else:
             st.caption("No options available for the current upstream selection.")
 
