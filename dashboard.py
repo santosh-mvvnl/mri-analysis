@@ -24,6 +24,42 @@ def make_cell_link(display_text, file_url, download_filename, is_numeric=False, 
     style_attr = f' style="{custom_style}"' if custom_style else ""
     return f'<a class="{cls}" href="{file_url}" download="{download_filename}"{style_attr}>{display_text}</a>'
 
+def format_in(val, decimals=0, prefix=""):
+    """
+    Formats integers and floats using the Indian numbering system:
+    1,000, 10,000, 1,00,000, 10,00,000, 1,00,00,000.
+    Preserves numerical precision and handles nulls, negatives, and currency.
+    """
+    if val is None or pd.isna(val):
+        return "-"
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return str(val)
+    is_neg = num < 0
+    num = abs(num)
+    if decimals > 0:
+        dec_fmt = f"{num:.{decimals}f}"
+        integer_part, decimal_part = dec_fmt.split(".")
+        dec_suffix = "." + decimal_part
+    else:
+        integer_part = str(int(round(num)))
+        dec_suffix = ""
+    if len(integer_part) <= 3:
+        res = integer_part
+    else:
+        last3 = integer_part[-3:]
+        remaining = integer_part[:-3]
+        groups = []
+        while len(remaining) > 2:
+            groups.insert(0, remaining[-2:])
+            remaining = remaining[:-2]
+        if remaining:
+            groups.insert(0, remaining)
+        res = ",".join(groups) + "," + last3
+    sign = "-" if is_neg else ""
+    return f"{sign}{prefix}{res}{dec_suffix}"
+
 # ----------------- PAGE CONFIGURATION -----------------
 st.set_page_config(
     page_title="UPPCL Master Billing MRI & HV Analysis",
@@ -271,77 +307,87 @@ if discom_df is None or div_df is None or gran_df is None:
             st.rerun()
     st.stop()
 
-# ----------------- 1. DROPDOWN FILTERS (SIDEBAR) -----------------
-st.sidebar.header("🔍 Dropdown Navigation Filters")
+# ----------------- 1. CONTEXTUAL DROPDOWN FILTERS ABOVE SUMMARIES (RULE #7) -----------------
+with st.container():
+    st.markdown("#### 🔍 Contextual Navigation & Administrative Filters")
+    
+    # Row 1: Administrative Hierarchy (Cascading)
+    f_c1, f_c2, f_c3, f_c4 = st.columns(4)
+    with f_c1:
+        discom_options = ["All DISCOMs"] + sorted(gran_df["discom"].dropna().unique().tolist())
+        sel_discom = st.selectbox("1. DISCOM:", options=discom_options, index=0)
 
-if st.sidebar.button("🔄 Reset All Filters", use_container_width=True):
-    st.session_state.clear()
-    st.rerun()
+    if sel_discom == "All DISCOMs":
+        df_step1 = gran_df.copy()
+    else:
+        df_step1 = gran_df[gran_df["discom"] == sel_discom].copy()
 
-# 1.1 DISCOM Dropdown
-discom_options = ["All DISCOMs"] + sorted(gran_df["discom"].dropna().unique().tolist())
-sel_discom = st.sidebar.selectbox("1. DISCOM:", options=discom_options, index=0)
+    with f_c2:
+        zone_options = ["All Zones"] + sorted(df_step1["zone"].dropna().unique().tolist())
+        sel_zone = st.selectbox("2. ZONE:", options=zone_options, index=0)
 
-if sel_discom == "All DISCOMs":
-    df_step1 = gran_df.copy()
-else:
-    df_step1 = gran_df[gran_df["discom"] == sel_discom].copy()
+    if sel_zone == "All Zones":
+        df_step2 = df_step1.copy()
+    else:
+        df_step2 = df_step1[df_step1["zone"] == sel_zone].copy()
 
-# 1.2 ZONE Dropdown (Cascading)
-zone_options = ["All Zones"] + sorted(df_step1["zone"].dropna().unique().tolist())
-sel_zone = st.sidebar.selectbox("2. ZONE:", options=zone_options, index=0)
+    with f_c3:
+        circle_options = ["All Circles"] + sorted(df_step2["circle"].dropna().unique().tolist())
+        sel_circle = st.selectbox("3. CIRCLE:", options=circle_options, index=0)
 
-if sel_zone == "All Zones":
-    df_step2 = df_step1.copy()
-else:
-    df_step2 = df_step1[df_step1["zone"] == sel_zone].copy()
+    if sel_circle == "All Circles":
+        df_step3 = df_step2.copy()
+    else:
+        df_step3 = df_step2[df_step2["circle"] == sel_circle].copy()
 
-# 1.3 CIRCLE Dropdown (Cascading)
-circle_options = ["All Circles"] + sorted(df_step2["circle"].dropna().unique().tolist())
-sel_circle = st.sidebar.selectbox("3. CIRCLE:", options=circle_options, index=0)
+    with f_c4:
+        div_options = ["All Divisions"] + sorted(df_step3["division_name"].dropna().unique().tolist())
+        sel_div = st.selectbox("4. DIVISION:", options=div_options, index=0)
 
-if sel_circle == "All Circles":
-    df_step3 = df_step2.copy()
-else:
-    df_step3 = df_step2[df_step2["circle"] == sel_circle].copy()
+    if sel_div == "All Divisions":
+        df_step4 = df_step3.copy()
+    else:
+        df_step4 = df_step3[df_step3["division_name"] == sel_div].copy()
 
-# 1.4 DIVISION Dropdown (Cascading)
-div_options = ["All Divisions"] + sorted(df_step3["division_name"].dropna().unique().tolist())
-sel_div = st.sidebar.selectbox("4. DIVISION:", options=div_options, index=0)
+    # Row 2: Consumer Attributes & Reset Action
+    f_r1, f_r2, f_r3, f_r4 = st.columns(4)
+    with f_r1:
+        load_cat_options = ["All Load Categories", "5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
+        sel_load_cat = st.selectbox("5. LOAD CATEGORY:", options=load_cat_options, index=0)
 
-if sel_div == "All Divisions":
-    df_step4 = df_step3.copy()
-else:
-    df_step4 = df_step3[df_step3["division_name"] == sel_div].copy()
+    if sel_load_cat == "All Load Categories":
+        df_step5 = df_step4.copy()
+    else:
+        df_step5 = df_step4[df_step4["load_category"] == sel_load_cat].copy()
 
-# 1.5 LOAD CATEGORY Dropdown
-load_cat_options = ["All Load Categories", "5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
-sel_load_cat = st.sidebar.selectbox("5. LOAD CATEGORY:", options=load_cat_options, index=0)
+    with f_r2:
+        supply_type_options = ["All Supply Types"] + sorted(df_step5["supply_type"].dropna().unique().tolist())
+        sel_supply_type = st.selectbox("6. SUPPLY TYPE:", options=supply_type_options, index=0)
 
-if sel_load_cat == "All Load Categories":
-    df_step5 = df_step4.copy()
-else:
-    df_step5 = df_step4[df_step4["load_category"] == sel_load_cat].copy()
+    if sel_supply_type == "All Supply Types":
+        df_step6 = df_step5.copy()
+    else:
+        df_step6 = df_step5[df_step5["supply_type"] == sel_supply_type].copy()
 
-# 1.6 SUPPLY TYPE Dropdown
-supply_type_options = ["All Supply Types"] + sorted(df_step5["supply_type"].dropna().unique().tolist())
-sel_supply_type = st.sidebar.selectbox("6. SUPPLY TYPE:", options=supply_type_options, index=0)
+    with f_r3:
+        status_options = ["All Statuses"] + sorted(df_step6["con_status"].dropna().unique().tolist())
+        sel_status = st.selectbox("7. CONNECTION STATUS:", options=status_options, index=0)
 
-if sel_supply_type == "All Supply Types":
-    df_step6 = df_step5.copy()
-else:
-    df_step6 = df_step5[df_step5["supply_type"] == sel_supply_type].copy()
+    if sel_status == "All Statuses":
+        df_filtered = df_step6.copy()
+    else:
+        df_filtered = df_step6[df_step6["con_status"] == sel_status].copy()
 
-# 1.7 CONNECTION STATUS (CON_STATUS) Dropdown
-status_options = ["All Statuses"] + sorted(df_step6["con_status"].dropna().unique().tolist())
-sel_status = st.sidebar.selectbox("7. CONNECTION STATUS (CON_STATUS):", options=status_options, index=0)
+    with f_r4:
+        st.write("")
+        st.write("")
+        if st.button("🔄 Reset All Filters", use_container_width=True):
+            st.session_state.clear()
+            st.rerun()
 
-if sel_status == "All Statuses":
-    df_filtered = df_step6.copy()
-else:
-    df_filtered = df_step6[df_step6["con_status"] == sel_status].copy()
+st.markdown("---")
 
-# ----------------- 2. DYNAMIC READABLE KPI CARDS (2 ROWS OF 3) -----------------
+# ----------------- 2. DYNAMIC READABLE KPI CARDS (2 ROWS OF 3 — INDIAN NUMBERING) -----------------
 total_consumers = int(df_filtered["matching_consumers"].sum())
 paying_consumers = int(df_filtered["paying_consumers"].sum())
 total_paid = float(df_filtered["total_paid_amt"].sum())
@@ -387,35 +433,35 @@ render_html(f"""
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 8px;">
     <div class="kpi-card">
         <div class="kpi-title">Matching Consumers (MRI & HV)</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}" download="{kpi_m_fname}">{total_consumers:,}</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}" download="{kpi_m_fname}">{format_in(total_consumers)}</a></div>
         <div class="kpi-subtext">Active Scope: <b>{html.escape(sel_discom)}</b> | {html.escape(sel_div)}</div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Paying Consumers Realization</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" download="{kpi_p_fname}">{paying_consumers:,}</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" download="{kpi_p_fname}">{format_in(paying_consumers)}</a></div>
         <div class="kpi-subtext">Compliance Ratio: <b>{compliance_pct:.1f}%</b> of total matching</div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Current Assessment Accounts</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}">{ca_consumers:,}</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}">{format_in(ca_consumers)}</a></div>
         <div class="kpi-subtext">Normal Bills (INF_BILL='N') within ₹10k/kW ceiling</div>
     </div>
 </div>
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px;">
     <div class="kpi-card">
         <div class="kpi-title">Total Paid Amount Realization</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" download="{kpi_p_fname}" style="color:#059669 !important;">₹ {paid_cr:,.2f} Cr</a></div>
-        <div class="kpi-subtext">Full Sum: <b>₹ {total_paid:,.2f}</b></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" download="{kpi_p_fname}" style="color:#059669 !important;">₹ {format_in(paid_cr, 2)} Cr</a></div>
+        <div class="kpi-subtext">Full Sum: <b>{format_in(total_paid, 2, prefix='₹ ')}</b></div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Current Assessment (Normal Bills)</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}" style="color:#0284c7 !important;">₹ {ca_cr:,.2f} Cr</a></div>
-        <div class="kpi-subtext">Full Sum: <b>₹ {total_ca:,.2f}</b></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}" style="color:#0284c7 !important;">₹ {format_in(ca_cr, 2)} Cr</a></div>
+        <div class="kpi-subtext">Full Sum: <b>{format_in(total_ca, 2, prefix='₹ ')}</b></div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Total Cumulative Outstanding</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_o_link}" download="{kpi_o_fname}" style="color:#dc2626 !important;">₹ {outst_cr:,.2f} Cr</a></div>
-        <div class="kpi-subtext">Full Sum: <b>₹ {total_outst:,.2f}</b></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_o_link}" download="{kpi_o_fname}" style="color:#dc2626 !important;">₹ {format_in(outst_cr, 2)} Cr</a></div>
+        <div class="kpi-subtext">Full Sum: <b>{format_in(total_outst, 2, prefix='₹ ')}</b></div>
     </div>
 </div>
 """)
@@ -468,14 +514,14 @@ with tab1:
         o_fname = f"{d_name}_outstanding_consumers.csv.gz"
 
         c_dname = make_cell_link(d_name, m_link, m_fname, is_numeric=False)
-        c_mcnt = make_cell_link(f"{m_cnt:,}", m_link, m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(f"{p_cnt:,}", p_link, p_fname, is_numeric=True)
+        c_mcnt = make_cell_link(format_in(m_cnt), m_link, m_fname, is_numeric=True)
+        c_pcnt = make_cell_link(format_in(p_cnt), p_link, p_fname, is_numeric=True)
         c_comp = make_cell_link(f"{comp:.1f}%", p_link, p_fname, is_numeric=True)
-        c_pcr = make_cell_link(f"₹ {p_cr:,.2f} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_ccr = make_cell_link(f"₹ {c_cr:,.2f} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_ocr = make_cell_link(f"₹ {o_cr:,.2f} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-        c_pamt = make_cell_link(f"₹ {p_amt:,.2f}", p_link, p_fname, is_numeric=True)
-        btn_cell = f'<a class="action-btn" href="{m_link}" download="{m_fname}">⬇️ Download {d_name} ({m_cnt:,} Accts)</a>'
+        c_pcr = make_cell_link(f"₹ {format_in(p_cr, 2)} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_ccr = make_cell_link(f"₹ {format_in(c_cr, 2)} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_ocr = make_cell_link(f"₹ {format_in(o_cr, 2)} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+        c_pamt = make_cell_link(format_in(p_amt, 2, prefix="₹ "), p_link, p_fname, is_numeric=True)
+        btn_cell = f'<a class="action-btn" href="{m_link}" download="{m_fname}">⬇️ Download {d_name} ({format_in(m_cnt)} Accts)</a>'
 
         table_rows_html.append(f"""
         <tr>
@@ -491,16 +537,16 @@ with tab1:
         </tr>
         """)
 
-    # Sticky Grand Total Row with strict 1:1 metric count download links
+    # Sticky Grand Total Row with strict 1:1 metric count download links (Indian Numbering)
     gt_d_cell = make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)
-    gt_m_cell = make_cell_link(f"{total_consumers:,}", gt_m_link, gt_m_fname, is_gt=True)
-    gt_p_cell = make_cell_link(f"{paying_consumers:,}", gt_p_link, gt_p_fname, is_gt=True)
+    gt_m_cell = make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)
+    gt_p_cell = make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)
     gt_comp_cell = make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)
-    gt_pcr_cell = make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_p_link, gt_p_fname, is_gt=True)
-    gt_ccr_cell = make_cell_link(f"₹ {ca_cr:,.2f} Cr", gt_c_link, gt_c_fname, is_gt=True)
-    gt_ocr_cell = make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_o_link, gt_o_fname, is_gt=True)
-    gt_pamt_cell = make_cell_link(f"₹ {total_paid:,.2f}", gt_p_link, gt_p_fname, is_gt=True)
-    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_m_link}" download="{gt_m_fname}">⬇️ Download Statewide ({total_consumers:,} Accts)</a>'
+    gt_pcr_cell = make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)
+    gt_ccr_cell = make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)
+    gt_ocr_cell = make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)
+    gt_pamt_cell = make_cell_link(format_in(total_paid, 2, prefix="₹ "), gt_p_link, gt_p_fname, is_gt=True)
+    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_m_link}" download="{gt_m_fname}">⬇️ Download Statewide ({format_in(total_consumers)} Accts)</a>'
 
     gt_row_html = f"""
     <tr class="grand-total-row">
@@ -601,7 +647,7 @@ with tab2:
             div_agg["district"].str.lower().str.contains(search_q, na=False)
         ]
 
-    st.write(f"Showing **{len(div_agg):,}** matching divisions:")
+    st.write(f"Showing **{format_in(len(div_agg))}** matching divisions:")
 
     # Build HTML table for division rows
     div_rows_html = []
@@ -639,13 +685,13 @@ with tab2:
         c_code = make_cell_link(d_code, m_link, m_fname)
         c_name = make_cell_link(html.escape(d_name), m_link, m_fname)
         c_dist = make_cell_link(d_dist, m_link, m_fname)
-        c_mcnt = make_cell_link(f"{m_cnt:,}", m_link, m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(f"{p_cnt:,}", p_link, p_fname, is_numeric=True)
+        c_mcnt = make_cell_link(format_in(m_cnt), m_link, m_fname, is_numeric=True)
+        c_pcnt = make_cell_link(format_in(p_cnt), p_link, p_fname, is_numeric=True)
         c_comp = make_cell_link(f"{comp:.1f}%", p_link, p_fname, is_numeric=True)
-        c_pcr = make_cell_link(f"₹ {p_cr:,.2f} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_ccr = make_cell_link(f"₹ {c_cr:,.2f} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_ocr = make_cell_link(f"₹ {o_cr:,.2f} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-        btn_cell = f'<a class="action-btn" href="{m_link}" download="{m_fname}">⬇️ Download {d_code} ({m_cnt:,} Accts)</a>'
+        c_pcr = make_cell_link(f"₹ {format_in(p_cr, 2)} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_ccr = make_cell_link(f"₹ {format_in(c_cr, 2)} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_ocr = make_cell_link(f"₹ {format_in(o_cr, 2)} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+        btn_cell = f'<a class="action-btn" href="{m_link}" download="{m_fname}">⬇️ Download {d_code} ({format_in(m_cnt)} Accts)</a>'
 
         div_rows_html.append(f"""
         <tr>
@@ -665,20 +711,20 @@ with tab2:
         </tr>
         """)
 
-    # Sticky Grand Total Row for Divisions with strict 1:1 metric count download links
+    # Sticky Grand Total Row for Divisions with strict 1:1 metric count download links (Indian Numbering)
     gt_div_d_cell = make_cell_link("ALL", gt_m_link, gt_m_fname, is_gt=True)
     gt_div_z_cell = make_cell_link("STATEWIDE", gt_m_link, gt_m_fname, is_gt=True)
     gt_div_c_cell = make_cell_link("STATEWIDE", gt_m_link, gt_m_fname, is_gt=True)
     gt_div_code_cell = make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_name = make_cell_link(f"STATEWIDE TOTAL ({len(div_agg):,} DIVISIONS)", gt_m_link, gt_m_fname, is_gt=True)
+    gt_div_name = make_cell_link(f"STATEWIDE TOTAL ({format_in(len(div_agg))} DIVISIONS)", gt_m_link, gt_m_fname, is_gt=True)
     gt_div_dist_cell = make_cell_link("ALL DISTRICTS", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_m_cell = make_cell_link(f"{total_consumers:,}", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_p_cell = make_cell_link(f"{paying_consumers:,}", gt_p_link, gt_p_fname, is_gt=True)
+    gt_div_m_cell = make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)
+    gt_div_p_cell = make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)
     gt_div_comp = make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)
-    gt_div_pcr = make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_p_link, gt_p_fname, is_gt=True)
-    gt_div_ccr = make_cell_link(f"₹ {ca_cr:,.2f} Cr", gt_c_link, gt_c_fname, is_gt=True)
-    gt_div_ocr = make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_o_link, gt_o_fname, is_gt=True)
-    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{gt_m_link}" download="{gt_m_fname}">⬇️ Download Statewide ({total_consumers:,} Accts)</a>'
+    gt_div_pcr = make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)
+    gt_div_ccr = make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)
+    gt_div_ocr = make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)
+    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{gt_m_link}" download="{gt_m_fname}">⬇️ Download Statewide ({format_in(total_consumers)} Accts)</a>'
 
     gt_div_row_html = f"""
     <tr class="grand-total-row">
@@ -780,12 +826,12 @@ with tab3:
             o_fname = f"{slug}_outstanding_consumers.csv.gz"
 
             c_cat = make_cell_link(f"<b>{l_cat}</b>", m_url, m_fname)
-            c_mcnt = make_cell_link(f"{m_cnt:,}", m_url, m_fname, is_numeric=True)
-            c_pcnt = make_cell_link(f"{p_cnt:,}", p_url, p_fname, is_numeric=True)
+            c_mcnt = make_cell_link(format_in(m_cnt), m_url, m_fname, is_numeric=True)
+            c_pcnt = make_cell_link(format_in(p_cnt), p_url, p_fname, is_numeric=True)
             c_comp = make_cell_link(f"{comp:.1f}%", p_url, p_fname, is_numeric=True)
-            c_pamt = make_cell_link(f"₹ {p_amt:,.2f} Cr", p_url, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-            c_camt = make_cell_link(f"₹ {c_amt:,.2f} Cr", c_url, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-            c_oamt = make_cell_link(f"₹ {o_amt:,.2f} Cr", o_url, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+            c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", p_url, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+            c_camt = make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", c_url, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+            c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", o_url, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
 
             load_rows_html.append(f"""
             <tr>
@@ -802,12 +848,12 @@ with tab3:
         load_gt_html = f"""
         <tr class="grand-total-row">
             <td>{make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{total_consumers:,}", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{paying_consumers:,}", gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
             <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {ca_cr:,.2f} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
         </tr>
         """
 
@@ -853,11 +899,11 @@ with tab3:
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
             c_cs = make_cell_link(f"<b>{cs_val}</b>", gt_m_link, gt_m_fname)
-            c_mcnt = make_cell_link(f"{m_cnt:,}", gt_m_link, gt_m_fname, is_numeric=True)
-            c_pcnt = make_cell_link(f"{p_cnt:,}", gt_p_link, gt_p_fname, is_numeric=True)
+            c_mcnt = make_cell_link(format_in(m_cnt), gt_m_link, gt_m_fname, is_numeric=True)
+            c_pcnt = make_cell_link(format_in(p_cnt), gt_p_link, gt_p_fname, is_numeric=True)
             c_comp = make_cell_link(f"{comp:.1f}%", gt_p_link, gt_p_fname, is_numeric=True)
-            c_pamt = make_cell_link(f"₹ {p_amt:,.2f} Cr", gt_p_link, gt_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-            c_oamt = make_cell_link(f"₹ {o_amt:,.2f} Cr", gt_o_link, gt_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+            c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", gt_p_link, gt_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+            c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", gt_o_link, gt_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
 
             cs_rows_html.append(f"""
             <tr>
@@ -873,11 +919,11 @@ with tab3:
         cs_gt_html = f"""
         <tr class="grand-total-row">
             <td>{make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{total_consumers:,}", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{paying_consumers:,}", gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
             <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
         </tr>
         """
 
@@ -924,12 +970,12 @@ with tab3:
         comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
         c_st = make_cell_link(f"<b>{st_code}</b>", gt_m_link, gt_m_fname)
-        c_mcnt = make_cell_link(f"{m_cnt:,}", gt_m_link, gt_m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(f"{p_cnt:,}", gt_p_link, gt_p_fname, is_numeric=True)
+        c_mcnt = make_cell_link(format_in(m_cnt), gt_m_link, gt_m_fname, is_numeric=True)
+        c_pcnt = make_cell_link(format_in(p_cnt), gt_p_link, gt_p_fname, is_numeric=True)
         c_comp = make_cell_link(f"{comp:.1f}%", gt_p_link, gt_p_fname, is_numeric=True)
-        c_pamt = make_cell_link(f"₹ {p_amt:,.2f} Cr", gt_p_link, gt_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_camt = make_cell_link(f"₹ {c_amt:,.2f} Cr", gt_c_link, gt_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_oamt = make_cell_link(f"₹ {o_amt:,.2f} Cr", gt_o_link, gt_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+        c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", gt_p_link, gt_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_camt = make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", gt_c_link, gt_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", gt_o_link, gt_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
 
         st_rows_html.append(f"""
         <tr>
@@ -946,12 +992,12 @@ with tab3:
     st_gt_html = f"""
     <tr class="grand-total-row">
         <td>{make_cell_link("GRAND TOTAL (ALL SUPPLY TYPES)", gt_m_link, gt_m_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"{total_consumers:,}", gt_m_link, gt_m_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"{paying_consumers:,}", gt_p_link, gt_p_fname, is_gt=True)}</td>
+        <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
+        <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
         <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"₹ {paid_cr:,.2f} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"₹ {ca_cr:,.2f} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"₹ {outst_cr:,.2f} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
+        <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
     </tr>
     """
 
