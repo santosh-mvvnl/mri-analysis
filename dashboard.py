@@ -307,6 +307,74 @@ if discom_df is None or div_df is None or gran_df is None:
             st.rerun()
     st.stop()
 
+def render_checkbox_dropdown(label, options, key_prefix):
+    """
+    Renders an openable dropdown filter using st.popover with adjacent checkboxes for each option.
+    All options are checked by default (value=True) upon initial load.
+    Users can check or uncheck any individual option, or use bulk 'Select All' and 'Clear All' buttons.
+    """
+    if not options:
+        return []
+
+    # Initialize each option key in session_state to True if not yet set
+    for opt in options:
+        k = f"{key_prefix}_chk_{opt}"
+        if k not in st.session_state:
+            st.session_state[k] = True
+
+    # Identify currently checked options among the available options in this scope
+    selected = [opt for opt in options if st.session_state.get(f"{key_prefix}_chk_{opt}", True)]
+    total = len(options)
+    n_sel = len(selected)
+
+    # Format button badge text
+    if n_sel == total:
+        badge = f"All ({total})"
+    elif n_sel == 0:
+        badge = "0 Selected"
+    elif n_sel == 1:
+        badge = str(selected[0])
+        if len(badge) > 16:
+            badge = badge[:13] + "..."
+    else:
+        badge = f"{n_sel}/{total} Selected"
+
+    popover_label = f"{label}: {badge}"
+    
+    with st.popover(popover_label, use_container_width=True):
+        st.markdown(f"**{label}**")
+        b_c1, b_c2 = st.columns(2)
+        if b_c1.button("Select All", key=f"{key_prefix}_btn_all", use_container_width=True):
+            for opt in options:
+                st.session_state[f"{key_prefix}_chk_{opt}"] = True
+            st.rerun()
+        if b_c2.button("Clear All", key=f"{key_prefix}_btn_clr", use_container_width=True):
+            for opt in options:
+                st.session_state[f"{key_prefix}_chk_{opt}"] = False
+            st.rerun()
+
+        # If more than 8 options, provide an instant search filter
+        filter_text = ""
+        if total > 8:
+            filter_text = st.text_input(
+                "Filter",
+                key=f"{key_prefix}_search",
+                placeholder="🔍 Type to filter list...",
+                label_visibility="collapsed"
+            )
+
+        visible_options = [opt for opt in options if filter_text.lower() in str(opt).lower()] if filter_text else options
+
+        # Scrollable container for checkboxes
+        container_height = 240 if total > 6 else min(200, max(80, total * 38))
+        with st.container(height=container_height):
+            for opt in visible_options:
+                st.checkbox(str(opt), key=f"{key_prefix}_chk_{opt}")
+
+    # Re-evaluate selected after user interaction
+    active_selected = [opt for opt in options if st.session_state.get(f"{key_prefix}_chk_{opt}", True)]
+    return active_selected
+
 # ----------------- 1. CONTEXTUAL DROPDOWN FILTERS ABOVE SUMMARIES (RULE #7) -----------------
 with st.container():
     st.markdown("#### 🔍 Contextual Navigation & Administrative Filters")
@@ -315,68 +383,68 @@ with st.container():
     f_c1, f_c2, f_c3, f_c4 = st.columns(4)
     with f_c1:
         discom_all = sorted(gran_df["discom"].dropna().unique().tolist())
-        sel_discoms = st.multiselect("1. DISCOMs (Checkboxes):", options=discom_all, placeholder="All DISCOMs (check to filter)")
+        sel_discoms = render_checkbox_dropdown("1. DISCOMs", discom_all, "discom")
 
-    if sel_discoms:
-        df_step1 = gran_df[gran_df["discom"].isin(sel_discoms)].copy()
-    else:
+    if len(sel_discoms) == len(discom_all):
         df_step1 = gran_df.copy()
+    else:
+        df_step1 = gran_df[gran_df["discom"].isin(sel_discoms)].copy()
 
     with f_c2:
         zone_all = sorted(df_step1["zone"].dropna().unique().tolist())
-        sel_zones = st.multiselect("2. ZONES (Checkboxes):", options=zone_all, placeholder="All Zones (check to filter)")
+        sel_zones = render_checkbox_dropdown("2. ZONES", zone_all, "zone")
 
-    if sel_zones:
-        df_step2 = df_step1[df_step1["zone"].isin(sel_zones)].copy()
-    else:
+    if len(sel_zones) == len(zone_all):
         df_step2 = df_step1.copy()
+    else:
+        df_step2 = df_step1[df_step1["zone"].isin(sel_zones)].copy()
 
     with f_c3:
         circle_all = sorted(df_step2["circle"].dropna().unique().tolist())
-        sel_circles = st.multiselect("3. CIRCLES (Checkboxes):", options=circle_all, placeholder="All Circles (check to filter)")
+        sel_circles = render_checkbox_dropdown("3. CIRCLES", circle_all, "circle")
 
-    if sel_circles:
-        df_step3 = df_step2[df_step2["circle"].isin(sel_circles)].copy()
-    else:
+    if len(sel_circles) == len(circle_all):
         df_step3 = df_step2.copy()
+    else:
+        df_step3 = df_step2[df_step2["circle"].isin(sel_circles)].copy()
 
     with f_c4:
         div_all = sorted(df_step3["division_name"].dropna().unique().tolist())
-        sel_divs = st.multiselect("4. DIVISIONS (Checkboxes):", options=div_all, placeholder="All Divisions (check to filter)")
+        sel_divs = render_checkbox_dropdown("4. DIVISIONS", div_all, "div")
 
-    if sel_divs:
-        df_step4 = df_step3[df_step3["division_name"].isin(sel_divs)].copy()
-    else:
+    if len(sel_divs) == len(div_all):
         df_step4 = df_step3.copy()
+    else:
+        df_step4 = df_step3[df_step3["division_name"].isin(sel_divs)].copy()
 
     # Row 2: Consumer Attributes & Reset Action (Cascading Checkbox Dropdowns)
     f_r1, f_r2, f_r3, f_r4 = st.columns(4)
     with f_r1:
         load_cat_all = ["5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
-        sel_load_cats = st.multiselect("5. LOAD CATEGORIES (Checkboxes):", options=load_cat_all, placeholder="All Load Categories (check to filter)")
+        sel_load_cats = render_checkbox_dropdown("5. LOAD CATEGORIES", load_cat_all, "load_cat")
 
-    if sel_load_cats:
-        df_step5 = df_step4[df_step4["load_category"].isin(sel_load_cats)].copy()
-    else:
+    if len(sel_load_cats) == len(load_cat_all):
         df_step5 = df_step4.copy()
+    else:
+        df_step5 = df_step4[df_step4["load_category"].isin(sel_load_cats)].copy()
 
     with f_r2:
         supply_type_all = sorted(df_step5["supply_type"].dropna().unique().tolist())
-        sel_supply_types = st.multiselect("6. SUPPLY TYPES (Checkboxes):", options=supply_type_all, placeholder="All Supply Types (check to filter)")
+        sel_supply_types = render_checkbox_dropdown("6. SUPPLY TYPES", supply_type_all, "supply_type")
 
-    if sel_supply_types:
-        df_step6 = df_step5[df_step5["supply_type"].isin(sel_supply_types)].copy()
-    else:
+    if len(sel_supply_types) == len(supply_type_all):
         df_step6 = df_step5.copy()
+    else:
+        df_step6 = df_step5[df_step5["supply_type"].isin(sel_supply_types)].copy()
 
     with f_r3:
         status_all = sorted(df_step6["con_status"].dropna().unique().tolist())
-        sel_statuses = st.multiselect("7. CONNECTION STATUS (Checkboxes):", options=status_all, placeholder="All Statuses (check to filter)")
+        sel_statuses = render_checkbox_dropdown("7. CONNECTION STATUS", status_all, "con_status")
 
-    if sel_statuses:
-        df_filtered = df_step6[df_step6["con_status"].isin(sel_statuses)].copy()
-    else:
+    if len(sel_statuses) == len(status_all):
         df_filtered = df_step6.copy()
+    else:
+        df_filtered = df_step6[df_step6["con_status"].isin(sel_statuses)].copy()
 
     with f_r4:
         st.write("")
@@ -401,22 +469,30 @@ outst_cr = total_outst / 1e7
 compliance_pct = (paying_consumers / total_consumers * 100) if total_consumers > 0 else 0.0
 
 # Active scope descriptions for KPI cards
-if sel_discoms:
-    scope_discom = ", ".join(sel_discoms) if len(sel_discoms) <= 2 else f"{len(sel_discoms)} DISCOMs"
-else:
+if len(sel_discoms) == len(discom_all):
     scope_discom = "All DISCOMs"
-
-if sel_divs:
-    scope_div = ", ".join(sel_divs) if len(sel_divs) <= 2 else f"{len(sel_divs)} Divisions"
+elif len(sel_discoms) == 1:
+    scope_discom = str(sel_discoms[0])
+elif len(sel_discoms) == 0:
+    scope_discom = "No DISCOM"
 else:
+    scope_discom = f"{len(sel_discoms)} DISCOMs"
+
+if len(sel_divs) == len(div_all):
     scope_div = "All Divisions"
+elif len(sel_divs) == 1:
+    scope_div = str(sel_divs[0])
+elif len(sel_divs) == 0:
+    scope_div = "No Division"
+else:
+    scope_div = f"{len(sel_divs)} Divisions"
 
 # Determine KPI download URLs based on active filter scope
-if sel_divs and len(sel_divs) == 1 and not df_step4.empty:
+if len(sel_divs) == 1 and not df_step4.empty:
     kpi_slug = str(df_step4["division_code"].iloc[0])
-elif sel_discoms and len(sel_discoms) == 1:
+elif len(sel_discoms) == 1:
     kpi_slug = str(sel_discoms[0])
-elif sel_load_cats and len(sel_load_cats) == 1:
+elif len(sel_load_cats) == 1:
     kpi_slug = sel_load_cats[0].replace(" ", "_")
 else:
     kpi_slug = "ALL_UP"
