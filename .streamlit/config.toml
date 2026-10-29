@@ -1,6 +1,6 @@
 [server]
 enableStaticServing = true
-headless = true
+headless = false
 port = 8501
 
 [theme]
