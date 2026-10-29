@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 ## MRI & High-Voltage (HV) Master Billing Analysis System
 
-**Document Version:** 2.1.0  
+**Document Version:** 2.2.0  
 **Effective Date:** 29-October-2026  
 **Author / Stakeholder:** santosh-mvvnl  
 **Applicable Discoms:** DVVNL, KESCO, MVVNL, PuVVNL, PVVNL  
@@ -13,10 +13,10 @@
 ### 1. Introduction & Executive Summary
 
 #### 1.1 Purpose
-The purpose of this document is to specify the functional and technical requirements for the **MRI & High-Voltage (HV) Master Billing Analysis System**. The system ingests, validates, filters, and summarizes monthly master billing records across all five electricity distribution companies (DISCOMs) of Uttar Pradesh to isolate consumers on **`MRI`** and **`HV`** billing cycles with contracted load of 5 kW and above, calculating authentic collections, sanitized current assessments, and total outstanding dues. The system joins data with the official administrative hierarchy (Zone, Circle, Division), provides cascading dropdown navigation, dynamically generates Grand Totals across all tables, enforces high visual readability, and exports complete 161-column superset consumer dossiers for division-level auditing.
+The purpose of this document is to specify the functional and technical requirements for the **MRI & High-Voltage (HV) Master Billing Analysis System**. The system ingests, validates, filters, and summarizes monthly master billing records across all five electricity distribution companies (DISCOMs) of Uttar Pradesh to isolate consumers on **`MRI`** and **`HV`** billing cycles with contracted load of 5 kW and above, calculating authentic collections, sanitized current assessments, and total outstanding dues. The system joins data with the official administrative hierarchy (Zone, Circle, Division), provides cascading dropdown navigation, dynamically generates Grand Totals across all tables, enforces 100% visual readability (zero clipping/ellipses), and creates direct in-cell clickable hyperlinks on summary values to download corresponding 161-column superset consumer dossiers.
 
 #### 1.2 Scope
-The scope encompasses all 615 division-level master billing datasets (`.csv.gz` files) for the billing cycle of September 2026 (`092026`). The pipeline performs parallel stream decompression, RFC 4180 compliant parsing, criteria-based filtering, and multi-tier aggregation with zero synthetic data generation.
+The scope encompasses all 615 division-level master billing datasets (`.csv.gz` files) for the billing cycle of September 2026 (`092026`). The pipeline performs parallel stream decompression, RFC 4180 compliant parsing, criteria-based filtering, multi-tier aggregation, and partitioned dossier generation with strict zero synthetic data generation.
 
 ---
 
@@ -34,7 +34,8 @@ The system strictly executes the following business rules:
 | **BR-06** | Assessment Outlier Filter | `CURRENT_ASSESSMENT` | $0.0 \le \text{CURRENT\_ASSESSMENT} \le \text{LOAD} \times 10,000$ | Exclude negative adjustments ($< 0$) and values exceeding consumer load $\times$ ₹10,000/kW/Month. |
 | **BR-07** | Total Outstanding Arrears | `TOTAL_OUTSTANDING` | Authentic Numeric Balance | Cumulative outstanding balance across matching consumers. |
 | **BR-08** | Hierarchy Mapping | `DIV_CODE` | Join with `Major Divisions` | Map division codes to `Zone Name`, `Circle Name`, `Division Name`, `DISCOM`, and `District`. |
-| **BR-09** | Superset Consumer Dossier | All 154 Raw Cols + 7 Mapped | 161 Columns Export | Export division-level dossiers for instant audit and verification. |
+| **BR-09** | Superset Consumer Dossier | All 154 Raw Cols + 7 Mapped | 161 Columns Export | Export division-level, DISCOM-level, and statewide dossiers for instant audit and verification. |
+| **BR-10** | In-Table Download Hyperlinks | Summary Table Cells | Direct Browser Download | Embed direct download links on summary values and dedicated action columns. |
 
 ---
 
@@ -49,20 +50,27 @@ The system strictly executes the following business rules:
   - `LOAD CATEGORY` (`All Load Categories`, `5 to 9 kW`, `Above 9 to 50 kW`, `Above 50 kW`)
   - `SUPPLY TYPE` (`All Supply Types` + individual tariffs)
   - `CON_STATUS` (`All Statuses`, `IN SERVICE`, `TD`, `TD >6 MONTHS`)
+- **FR-1.2**: One-click "Reset All Filters" button to immediately restore the statewide view.
 
 #### 3.2 Dynamic Grand Total Calculation
-- **FR-2.1**: Every summary table (DISCOM summary, Division hierarchy, Load category, Supply type, Connection status) must compute and append an explicit **Grand Total** row at the bottom.
-- **FR-2.2**: The Grand Total row must dynamically update whenever dropdown filters are changed.
+- **FR-2.1**: Every summary table (DISCOM aggregate, Division hierarchy, Load category, Supply type, Connection status) must feature an explicit, bold, highlighted **Grand Total** row at the bottom.
+- **FR-2.2**: The Grand Total row must be pinned to the bottom of scrollable containers (`position: sticky; bottom: 0;`) so it remains constantly visible during scrolling.
+- **FR-2.3**: Grand Total values dynamically recalculate based on active dropdown filters.
 
-#### 3.3 Superset Consumer Dossier Downloads
-- **FR-3.1**: Partition and persist division-level consumer lists under `output/consumer_dossiers/<div_code>_consumers.csv.gz`.
-- **FR-3.2**: Each consumer record shall contain the full 161-column superset (7 administrative hierarchy columns + 154 raw master billing columns).
-- **FR-3.3**: Provide one-click division dossier downloads in the dashboard.
+#### 3.3 In-Cell Superset Consumer Dossier Hyperlinks
+- **FR-3.1**: Partition and persist division dossiers under `output/consumer_dossiers/<div_code>_consumers.csv.gz` (442 files).
+- **FR-3.2**: Generate consolidated DISCOM-level archives (`output/consumer_dossiers/<discom>_consumers.csv.gz`) and a statewide archive (`ALL_UP_consumers.csv.gz`).
+- **FR-3.3**: Direct download hyperlinks must be embedded inside table cells:
+  - Tab 1: DISCOM Name, Matching Consumers, and Action column download the full DISCOM dossier.
+  - Tab 2: Division Code, Division Name, Matching Consumers, and Action column download the specific division dossier.
+  - Grand Total rows download the complete statewide 895,127-consumer dataset.
+- **FR-3.4**: Files are served directly via Streamlit static serving (`[server] enableStaticServing = true`) at `app/static/`.
 
-#### 3.4 Visual Readability & Typography
-- **FR-4.1**: Standard comma grouping for all integer metrics (e.g. `108,805`).
-- **FR-4.2**: Dual financial metrics showing exact values and ₹ Crores (`₹ 418.46 Cr`).
-- **FR-4.3**: Custom CSS for high-contrast typography, generous cell padding, and right-aligned numerical data.
+#### 3.4 Visual Readability, Ergonomics & Zero Truncation
+- **FR-4.1**: Standard comma grouping for all integer metrics (e.g. `895,127`).
+- **FR-4.2**: Dual financial metrics showing ₹ Crores (`₹ 2,479.14 Cr`) alongside exact Rupee values (`₹ 2,479,139,837.28`).
+- **FR-4.3**: High-readability KPI cards structured in two rows of 3 spacious cards, completely eliminating text wrapping or numerical clipping.
+- **FR-4.4**: Pure custom HTML tables styled with `white-space: nowrap !important;`, generous cell padding, right-aligned tabular numbers, sticky navy headers (`#0f172a`), and alternating zebra striping.
 
 ---
 

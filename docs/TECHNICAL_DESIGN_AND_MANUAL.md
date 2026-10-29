@@ -3,6 +3,7 @@
 
 **Project:** MRI Analysis  
 **Repository Directory:** `D:\AG Project\MRI Analysis`  
+**Document Version:** 2.2.0  
 **Author:** santosh-mvvnl  
 
 ---
@@ -23,8 +24,10 @@ flowchart TD
     I --> J["DISCOM Summary CSV (Grand Total)<br/>(output/discom_summary_092026.csv)"]
     I --> K["Division Hierarchy CSV (Grand Total)<br/>(output/division_summary_092026.csv)"]
     I --> L["Granular Multi-Dim CSV<br/>(output/mri_hv_granular_092026.csv)"]
-    I --> M2["Division Dossiers (161 Columns)<br/>(output/consumer_dossiers/*.csv.gz)"]
-    J & K & L & M2 --> N["Streamlit Interactive Dashboard<br/>(dashboard.py with Dropdown Filters)"]
+    I --> M2["Division Dossiers (161 Columns)<br/>(output/consumer_dossiers/DIV*.csv.gz)"]
+    M2 --> CD["Consolidated DISCOM & Statewide Dossiers<br/>(output/consumer_dossiers/<discom>_consumers.csv.gz<br/>output/consumer_dossiers/ALL_UP_consumers.csv.gz)"]
+    CD --> S["Static Serving Layer<br/>(static/ junction -> output/consumer_dossiers)"]
+    J & K & L & S --> N["Streamlit Interactive Dashboard<br/>(dashboard.py with Direct In-Cell Hyperlinks)"]
 ```
 
 ---
@@ -43,16 +46,23 @@ flowchart TD
     - Total Outstanding = `TOTAL_OUTSTANDING`.
     - Multi-dimensional slices by `(supply_type, load_category, con_status)`.
     - **Consumer Dossier Generator**: Writes complete 161-column records to `output/consumer_dossiers/<div_code>_consumers.csv.gz`.
-  - `main()`: Scans DISCOM directories, runs parallel workers, merges hierarchy, and writes 3 summary CSV outputs + division dossier files.
+  - `build_consolidated_dossiers(dossiers_dir, division_records)`: Aggregates all 442 division dossiers into DISCOM-specific archives (`DVVNL_consumers.csv.gz`, etc.) and a statewide master archive (`ALL_UP_consumers.csv.gz`).
+  - `main()`: Orchestrates parallel ingestion, merges hierarchy, and writes 3 summary CSV outputs + division and consolidated dossiers.
 
 #### 2.2 `dashboard.py`
 - **Role**: Streamlit-based interactive web dashboard for real-time visualization, filtering, and export.
 - **Key Features**:
   - **Cascading Dropdown Filters**: Clean single-select dropdowns for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
   - **Categorical Dropdown Filters**: `LOAD CATEGORY`, `SUPPLY TYPE`, and `CON_STATUS`.
-  - **Explicit Grand Total Rows**: In all summary and breakdown tables with dynamic recalculation.
-  - **One-Click Superset Dossier Downloads**: Download any division's full 161-column consumer dataset directly as a CSV.
-  - **High Visual Readability**: Custom typography, right-aligned numbers with commas, and high-contrast KPI cards.
+  - **Direct In-Cell Download Hyperlinks**:
+    - Every DISCOM name, division code, division name, and consumer count cell functions as a clickable download link for its superset dossier.
+    - Dedicated action column with prominent download buttons.
+  - **Persistent Grand Total Rows**: Styled with sticky positioning (`position: sticky; bottom: 0;`), bold navy text, and light blue background across all tabs.
+  - **Zero-Truncation Custom HTML Engine**:
+    - Pure HTML tables with `white-space: nowrap !important;`, preventing ellipses or cell clipping.
+    - Right-aligned tabular numbers with comma formatting.
+    - Two rows of 3 spacious KPI cards with full Rupee subtotals.
+  - **Static Serving Layer**: Utilizes `.streamlit/config.toml` (`[server] enableStaticServing = true`) and a local `static` directory junction to serve compressed files directly without browser memory bottlenecks.
 
 ---
 
@@ -83,3 +93,8 @@ Or execute the shortcut batch file:
 .\run_dashboard.bat
 ```
 The dashboard will open automatically in your browser at `http://localhost:8501`.
+
+#### 3.4 Downloading Consumer Dossiers
+- **Division Level**: Navigate to Tab 2 and click on any Division Code, Division Name, Consumer Count, or the `⬇️ Download` button.
+- **DISCOM Level**: Navigate to Tab 1 and click on any DISCOM Name or the `⬇️ Download` button.
+- **Statewide Master**: Click the Grand Total row's download link in Tab 1 or Tab 2 to download the complete 895,127-consumer dataset.

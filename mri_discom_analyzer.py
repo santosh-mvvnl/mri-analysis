@@ -499,5 +499,53 @@ def main():
         writer.writerows(granular_records)
     print(f"[Saved] Granular Multi-Dimensional CSV: {os.path.abspath(gran_csv_path)}")
 
+    # 4. Build Consolidated DISCOM & Statewide Dossiers
+    build_consolidated_dossiers(dossiers_dir, division_records)
+
+def build_consolidated_dossiers(dossiers_dir, division_records):
+    """Aggregates individual division dossiers into DISCOM and Statewide archives."""
+    import glob
+    print("\nGenerating consolidated DISCOM and Statewide superset dossiers...")
+    div_to_discom = {r["division_code"]: r["discom"] for r in division_records if r.get("discom") != "TOTAL"}
+    discoms = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
+    
+    writers = {}
+    for d in discoms:
+        p = os.path.join(dossiers_dir, f"{d}_consumers.csv.gz")
+        writers[d] = gzip.open(p, "wt", newline="", encoding="utf-8")
+    
+    state_path = os.path.join(dossiers_dir, "ALL_UP_consumers.csv.gz")
+    state_writer = gzip.open(state_path, "wt", newline="", encoding="utf-8")
+    
+    header_written = {d: False for d in discoms}
+    state_header_written = False
+
+    files = glob.glob(os.path.join(dossiers_dir, "DIV*.csv.gz"))
+    for fpath in files:
+        fname = os.path.basename(fpath)
+        div_code = fname.replace("_consumers.csv.gz", "")
+        discom = div_to_discom.get(div_code)
+        if not discom or discom not in writers:
+            continue
+
+        w = writers[discom]
+        with gzip.open(fpath, "rt", encoding="utf-8") as f_in:
+            hdr = f_in.readline()
+            if not header_written[discom]:
+                w.write(hdr)
+                header_written[discom] = True
+            if not state_header_written:
+                state_writer.write(hdr)
+                state_header_written = True
+
+            for line in f_in:
+                w.write(line)
+                state_writer.write(line)
+
+    for w in writers.values():
+        w.close()
+    state_writer.close()
+    print(f"[Saved] Consolidated DISCOM & Statewide Dossiers in: {os.path.abspath(dossiers_dir)}")
+
 if __name__ == "__main__":
     main()

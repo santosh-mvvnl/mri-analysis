@@ -50,3 +50,4 @@ $RECYCLE.BIN/
 
 # Heavy consumer dossier archives (generated locally by pipeline)
 output/consumer_dossiers/
+static/
