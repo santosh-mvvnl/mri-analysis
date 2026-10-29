@@ -356,8 +356,8 @@ def on_toggle_select_all(key_prefix, available_options):
         st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
 
 def on_toggle_search_results(key_prefix, matching_options, available_options):
-    new_val = st.session_state.get(f"{key_prefix}_chk_all_results", True)
-    add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", True)
+    new_val = st.session_state.get(f"{key_prefix}_chk_all_results", False)
+    add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
     choice_dict = st.session_state[f"user_choices_{key_prefix}"]
     if new_val:
         if not add_to_curr:
@@ -418,11 +418,11 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
             # 2. Quick Action Buttons (Select All / Clear All or Results)
             b_c1, b_c2 = st.columns(2)
-            btn_all_label = "Select All" if not search_query else "Select Results"
+            btn_all_label = "Select All" if not search_query else "Select Only Results"
             btn_clr_label = "Clear All" if not search_query else "Clear Results"
 
             if b_c1.button(btn_all_label, key=f"{key_prefix}_btn_all", use_container_width=True):
-                add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", True)
+                add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
                 if search_query and not add_to_curr:
                     for opt in available_options:
                         if opt not in matching_options:
@@ -441,7 +441,12 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
             # 3. Excel-style Special Checkboxes
             if search_query:
-                all_matching_selected = len(matching_options) > 0 and all(choice_dict.get(opt, True) for opt in matching_options)
+                add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
+                all_matching_selected = (
+                    len(matching_options) > 0 and 
+                    all(choice_dict.get(opt, True) for opt in matching_options) and
+                    (n_sel == len(matching_options) or add_to_curr)
+                )
                 st.session_state[f"{key_prefix}_chk_all_results"] = all_matching_selected
 
                 st.checkbox(
@@ -452,7 +457,7 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
                 )
 
                 if f"{key_prefix}_chk_add_to_filter" not in st.session_state:
-                    st.session_state[f"{key_prefix}_chk_add_to_filter"] = True
+                    st.session_state[f"{key_prefix}_chk_add_to_filter"] = False
 
                 st.checkbox(
                     "Add current selection to filter",
