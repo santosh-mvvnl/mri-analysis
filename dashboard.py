@@ -310,8 +310,9 @@ if discom_df is None or div_df is None or gran_df is None:
 def render_checkbox_dropdown(label, options, key_prefix):
     """
     Renders an openable dropdown filter using st.popover with adjacent checkboxes.
-    Each filter operates with complete state isolation:
+    Each filter operates with complete state isolation and instant badge synchronization:
     - Dedicated persistent selection set stored in st.session_state[f"filter_sel_{key_prefix}"].
+    - Pre-render synchronization from widget keys ensures instant badge and count reactivity.
     - Bulk 'Select All' and 'Clear All' buttons modify ONLY this filter's selection set.
     - Other filters are NEVER reset or altered unless the dedicated 'Reset All Filters' button is clicked.
     """
@@ -322,14 +323,23 @@ def render_checkbox_dropdown(label, options, key_prefix):
     if state_key not in st.session_state:
         st.session_state[state_key] = set(options)
 
-    # Maintain current selection for valid options in this scope
-    selected_set = st.session_state[state_key]
-    active_selected = [opt for opt in options if opt in selected_set]
-    
+    # Pre-render synchronization from widget keys ensures instant count update on every click
+    for opt in options:
+        k = f"{key_prefix}_chk_{opt}"
+        if k in st.session_state:
+            if st.session_state[k]:
+                st.session_state[state_key].add(opt)
+            else:
+                st.session_state[state_key].discard(opt)
+        else:
+            st.session_state[k] = (opt in st.session_state[state_key])
+
+    # Re-evaluate active selection after instant synchronization
+    active_selected = [opt for opt in options if opt in st.session_state[state_key]]
     total = len(options)
     n_sel = len(active_selected)
 
-    # Format button badge text
+    # Format button badge text instantly
     if n_sel == total:
         badge = f"All ({total})"
     elif n_sel == 0:
@@ -374,14 +384,7 @@ def render_checkbox_dropdown(label, options, key_prefix):
         with st.container(height=container_height):
             for opt in visible_options:
                 chk_key = f"{key_prefix}_chk_{opt}"
-                if chk_key not in st.session_state:
-                    st.session_state[chk_key] = (opt in selected_set)
-                
-                val = st.checkbox(str(opt), value=st.session_state[chk_key], key=chk_key)
-                if val and opt not in selected_set:
-                    st.session_state[state_key].add(opt)
-                elif not val and opt in selected_set:
-                    st.session_state[state_key].discard(opt)
+                st.checkbox(str(opt), key=chk_key)
 
     # Re-evaluate active selected from this filter's isolated set
     return [opt for opt in options if opt in st.session_state[state_key]]
