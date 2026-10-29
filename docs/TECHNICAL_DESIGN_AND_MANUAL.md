@@ -3,7 +3,7 @@
 
 **Project:** MRI Analysis  
 **Repository Directory:** `D:\AG Project\MRI Analysis`  
-**Document Version:** 2.2.3  
+**Document Version:** 2.3.0  
 **Author:** santosh-mvvnl  
 
 ---
@@ -25,9 +25,11 @@ flowchart TD
     I --> K["Division Hierarchy CSV (Grand Total)<br/>(output/division_summary_092026.csv)"]
     I --> L["Granular Multi-Dim CSV<br/>(output/mri_hv_granular_092026.csv)"]
     I --> M2["Division Dossiers (161 Columns)<br/>(output/consumer_dossiers/DIV*.csv.gz)"]
-    M2 --> CD["Consolidated DISCOM & Statewide Dossiers<br/>(output/consumer_dossiers/<discom>_consumers.csv.gz<br/>output/consumer_dossiers/ALL_UP_consumers.csv.gz)"]
+    M2 --> P["Exact Metric Partitioning Engine<br/>(partition_dossiers_v2.py)"]
+    P --> MP["Metric Slices per Division:<br/>_matching.csv.gz<br/>_paying.csv.gz<br/>_ca.csv.gz<br/>_outstanding.csv.gz"]
+    MP --> CD["Consolidated DISCOM, Category & Statewide Metric Slices<br/>(output/consumer_dossiers/<discom>_<metric>.csv.gz<br/>output/consumer_dossiers/ALL_UP_<metric>.csv.gz)"]
     CD --> S["Static Serving Layer<br/>(static/ junction -> output/consumer_dossiers)"]
-    J & K & L & S --> N["Streamlit Interactive Dashboard<br/>(dashboard.py with Direct In-Cell Hyperlinks)"]
+    J & K & L & S --> N["Streamlit Interactive Dashboard<br/>(dashboard.py with 1:1 Metric Count Hyperlinks)"]
 ```
 
 ---
@@ -49,20 +51,32 @@ flowchart TD
   - `build_consolidated_dossiers(dossiers_dir, division_records)`: Aggregates all 442 division dossiers into DISCOM-specific archives (`DVVNL_consumers.csv.gz`, etc.) and a statewide master archive (`ALL_UP_consumers.csv.gz`).
   - `main()`: Orchestrates parallel ingestion, merges hierarchy, and writes 3 summary CSV outputs + division and consolidated dossiers.
 
-#### 2.2 `dashboard.py`
+#### 2.2 `partition_dossiers_v2.py`
+- **Role**: High-speed parallel partitioning engine that splits all division consumer dossiers into exact metric files with strict 1:1 count parity:
+  - `<div_code>_matching.csv.gz`: Exact matching consumer universe.
+  - `<div_code>_paying.csv.gz`: Exact paying consumers (`TOTAL_PAY_AMT > 0`).
+  - `<div_code>_ca.csv.gz`: Exact normal assessment accounts (`INF_BILL == 'N'` & $0 \le \text{CA} \le \text{LOAD} \times 10,000$).
+  - `<div_code>_outstanding.csv.gz`: Exact ledger arrears accounts (`TOTAL_OUTSTANDING > 0`).
+  - Consolidated aggregates for DISCOMs (`<discom>_<metric>.csv.gz`), load categories (`5_to_9_kW_<metric>.csv.gz`, etc.), and Statewide (`ALL_UP_<metric>.csv.gz`).
+
+#### 2.3 `dashboard.py`
 - **Role**: Streamlit-based interactive web dashboard for real-time visualization, filtering, and export.
 - **Key Features**:
   - **Cascading Dropdown Filters**: Clean single-select dropdowns for `DISCOM` $\rightarrow$ `ZONE` $\rightarrow$ `CIRCLE` $\rightarrow$ `DIVISION`.
   - **Categorical Dropdown Filters**: `LOAD CATEGORY`, `SUPPLY TYPE`, and `CON_STATUS`.
-  - **Direct In-Cell Download Hyperlinks**:
-    - Every DISCOM name, division code, division name, and consumer count cell functions as a clickable download link for its superset dossier.
-    - Dedicated action column with prominent download buttons.
-  - **Persistent Grand Total Rows**: Styled with sticky positioning (`position: sticky; bottom: 0;`), bold navy text, and light blue background across all tabs.
+  - **Strict 1:1 Metric Count In-Cell Hyperlinks**:
+    - Clicking on "Paying Consumers", "Payment Compliance %", "Paid Realization (Cr)", or "Total Paid (Exact INR)" downloads strictly that exact count of paying accounts.
+    - Clicking on "Matching Consumers" or hierarchy columns downloads strictly matching accounts.
+    - Clicking on "Current Assessment (Cr)" downloads strictly normal assessment accounts.
+    - Clicking on "Total Outstanding (Cr)" downloads strictly ledger arrear accounts.
+    - Clicking on "Load Category" rows downloads strictly consumers in that specific bracket.
+    - Grand Total rows download strictly Statewide metric files (`ALL_UP_...`).
+    - Dynamic KPI cards at the top dynamically link to the active scope's exact metric slices.
   - **Zero-Truncation Custom HTML Engine**:
     - Pure HTML tables with `white-space: nowrap !important;`, preventing ellipses or cell clipping.
     - Right-aligned tabular numbers with comma formatting.
     - Two rows of 3 spacious KPI cards with full Rupee subtotals.
-  - **Static Serving Layer**: Utilizes `.streamlit/config.toml` (`[server] enableStaticServing = true`) and a local `static` directory junction to serve compressed files directly without browser memory bottlenecks.
+  - **Static Serving Layer**: Utilizes `.streamlit/config.toml` (`[server] enableStaticServing = true`) and a local `static` directory junction pointing to `output/consumer_dossiers` to serve compressed files directly without browser memory bottlenecks.
 
 ---
 
@@ -94,7 +108,11 @@ Or execute the shortcut batch file:
 ```
 The dashboard will open automatically in your browser at `http://localhost:8501`.
 
-#### 3.4 Downloading Consumer Dossiers
-- **Division Level**: Navigate to Tab 2 and click on any Division Code, Division Name, Consumer Count, or the `⬇️ Download` button.
-- **DISCOM Level**: Navigate to Tab 1 and click on any DISCOM Name or the `⬇️ Download` button.
-- **Statewide Master**: Click the Grand Total row's download link in Tab 1 or Tab 2 to download the complete 895,127-consumer dataset.
+#### 3.4 Downloading Consumer Dossiers with Exact Count Parity
+- **Division Level**: Navigate to Tab 2 and click on any specific cell:
+  - Click on **Matching Consumers** or Division Code/Name to download the exact matching accounts list.
+  - Click on **Paying Consumers** or **Paid Realization** to download strictly paying accounts (`TOTAL_PAY_AMT > 0`).
+  - Click on **Current Assmt** to download strictly normal assessment accounts.
+  - Click on **Total Outstanding** to download strictly ledger arrear accounts.
+- **DISCOM Level**: Navigate to Tab 1 and click on the corresponding metric cell to download that DISCOM's exact metric partition.
+- **Statewide Master**: Click the Grand Total row's cells in Tab 1 or Tab 2 to download the complete statewide metric files (895,127 matching or 651,610 paying).

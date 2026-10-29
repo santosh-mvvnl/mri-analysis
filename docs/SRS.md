@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 ## MRI & High-Voltage (HV) Master Billing Analysis System
 
-**Document Version:** 2.2.3  
+**Document Version:** 2.3.0  
 **Effective Date:** 29-October-2026  
 **Author / Stakeholder:** santosh-mvvnl  
 **Applicable Discoms:** DVVNL, KESCO, MVVNL, PuVVNL, PVVNL  
@@ -13,7 +13,7 @@
 ### 1. Introduction & Executive Summary
 
 #### 1.1 Purpose
-The purpose of this document is to specify the functional and technical requirements for the **MRI & High-Voltage (HV) Master Billing Analysis System**. The system ingests, validates, filters, and summarizes monthly master billing records across all five electricity distribution companies (DISCOMs) of Uttar Pradesh to isolate consumers on **`MRI`** and **`HV`** billing cycles with contracted load of 5 kW and above, calculating authentic collections, sanitized current assessments, and total outstanding dues. The system joins data with the official administrative hierarchy (Zone, Circle, Division), provides cascading dropdown navigation, dynamically generates Grand Totals across all tables, enforces 100% visual readability (zero clipping/ellipses), and creates direct in-cell clickable hyperlinks on summary values to download corresponding 161-column superset consumer dossiers.
+The purpose of this document is to specify the functional and technical requirements for the **MRI & High-Voltage (HV) Master Billing Analysis System**. The system ingests, validates, filters, and summarizes monthly master billing records across all five electricity distribution companies (DISCOMs) of Uttar Pradesh to isolate consumers on **`MRI`** and **`HV`** billing cycles with contracted load of 5 kW and above, calculating authentic collections, sanitized current assessments, and total outstanding dues. The system joins data with the official administrative hierarchy (Zone, Circle, Division), provides cascading dropdown navigation, dynamically generates Grand Totals across all tables, enforces 100% visual readability (zero clipping/ellipses), and creates direct in-cell clickable hyperlinks on **every summary value with strict 1:1 metric count parity** to download strictly the exact subset of consumer records corresponding to each individual metric.
 
 #### 1.2 Scope
 The scope encompasses all 615 division-level master billing datasets (`.csv.gz` files) for the billing cycle of September 2026 (`092026`). The pipeline performs parallel stream decompression, RFC 4180 compliant parsing, criteria-based filtering, multi-tier aggregation, and partitioned dossier generation with strict zero synthetic data generation.
@@ -34,8 +34,8 @@ The system strictly executes the following business rules:
 | **BR-06** | Assessment Outlier Filter | `CURRENT_ASSESSMENT` | $0.0 \le \text{CURRENT\_ASSESSMENT} \le \text{LOAD} \times 10,000$ | Exclude negative adjustments ($< 0$) and values exceeding consumer load $\times$ ₹10,000/kW/Month. |
 | **BR-07** | Total Outstanding Arrears | `TOTAL_OUTSTANDING` | Authentic Numeric Balance | Cumulative outstanding balance across matching consumers. |
 | **BR-08** | Hierarchy Mapping | `DIV_CODE` | Join with `Major Divisions` | Map division codes to `Zone Name`, `Circle Name`, `Division Name`, `DISCOM`, and `District`. |
-| **BR-09** | Superset Consumer Dossier | All 154 Raw Cols + 7 Mapped | 161 Columns Export | Export division-level, DISCOM-level, and statewide dossiers for instant audit and verification. |
-| **BR-10** | In-Table Download Hyperlinks | Summary Table Cells | Direct Browser Download | Embed direct download links on summary values and dedicated action columns. |
+| **BR-09** | Superset Consumer Dossier | All 154 Raw Cols + 7 Mapped | 161 Columns Export | Export division-level, DISCOM-level, category-level, and statewide dossiers for instant audit and verification. |
+| **BR-10** | Strict 1:1 Metric Count Parity | In-Table Download Hyperlinks | Direct Browser Download | Every clickable cell downloads strictly the exact subset of consumers for that metric (e.g. paying consumers download strictly paying accounts, matching downloads matching accounts). |
 
 ---
 
@@ -57,13 +57,21 @@ The system strictly executes the following business rules:
 - **FR-2.2**: The Grand Total row must be pinned to the bottom of scrollable containers (`position: sticky; bottom: 0;`) so it remains constantly visible during scrolling.
 - **FR-2.3**: Grand Total values dynamically recalculate based on active dropdown filters.
 
-#### 3.3 In-Cell Superset Consumer Dossier Hyperlinks
-- **FR-3.1**: Partition and persist division dossiers under `output/consumer_dossiers/<div_code>_consumers.csv.gz` (442 files).
-- **FR-3.2**: Generate consolidated DISCOM-level archives (`output/consumer_dossiers/<discom>_consumers.csv.gz`) and a statewide archive (`ALL_UP_consumers.csv.gz`).
-- **FR-3.3**: Direct download hyperlinks must be embedded inside table cells:
-  - Tab 1: DISCOM Name, Matching Consumers, and Action column download the full DISCOM dossier.
-  - Tab 2: Division Code, Division Name, Matching Consumers, and Action column download the specific division dossier.
-  - Grand Total rows download the complete statewide 895,127-consumer dataset.
+#### 3.3 Strict 1:1 Metric Count Parity In-Cell Hyperlinks
+- **FR-3.1**: Partition and persist exact metric slices under `output/consumer_dossiers/`:
+  - `<div_code>_matching.csv.gz` (Matching consumer universe)
+  - `<div_code>_paying.csv.gz` (Paying accounts `TOTAL_PAY_AMT > 0`)
+  - `<div_code>_ca.csv.gz` (Valid normal assessment accounts `INF_BILL == 'N'` & $0 \le \text{CA} \le \text{LOAD} \times 10,000$)
+  - `<div_code>_outstanding.csv.gz` (Accounts with ledger arrears `TOTAL_OUTSTANDING > 0`)
+- **FR-3.2**: Generate aggregated DISCOM-level metric files (`<discom>_matching.csv.gz`, `<discom>_paying.csv.gz`, `<discom>_ca.csv.gz`, `<discom>_outstanding.csv.gz`), category metric files (`5_to_9_kW_...`, `Above_9_to_50_kW_...`, `Above_50_kW_...`), and statewide metric files (`ALL_UP_matching.csv.gz`, `ALL_UP_paying.csv.gz`, `ALL_UP_ca.csv.gz`, `ALL_UP_outstanding.csv.gz`).
+- **FR-3.3**: Direct download hyperlinks embedded inside table cells adhere to **strict 1:1 count parity**:
+  - Clicking on **"Paying Consumers"**, **"Payment Compliance %"**, **"Paid Realization (Cr)"**, or **"Total Paid (Exact INR)"** downloads strictly that exact count of paying consumers.
+  - Clicking on **"Matching Consumers"** or administrative hierarchy columns downloads strictly that exact count of matching consumers.
+  - Clicking on **"Current Assmt (Cr)"** downloads strictly normal assessment accounts.
+  - Clicking on **"Total Outstanding (Cr)"** downloads strictly ledger arrear accounts.
+  - Clicking on **"Load Category"** rows downloads strictly consumers in that load bracket.
+  - Grand Total rows download strictly Statewide metric files.
+  - KPI cards at the top dynamically link to the active scope's exact metric slices.
 - **FR-3.4**: Files are served directly via Streamlit static serving (`[server] enableStaticServing = true`) at `app/static/`.
 
 #### 3.4 Visual Readability, Ergonomics & Zero Truncation
@@ -77,7 +85,7 @@ The system strictly executes the following business rules:
 ### 4. Authentic Baseline Reconciliation (September 2026 — MRI & HV)
 
 | DISCOM | Total Files | Records Scanned | Matching Consumers (`LOAD >= 5`, `OPR=Y`, MRI/HV) | Paying Consumers (`PAY > 0`) | Payment Ratio | Total Paid Amount (₹ Cr) | Current Assessment (₹ Cr) *(Normal Bills `INF_BILL == 'N'`, `≤ 10k/kW`)* | Total Outstanding (₹ Cr) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **DVVNL** | 114 | 8,692,421 | 108,805 | 75,815 | 69.7% | ₹ 418.46 Cr | ₹ 482.37 Cr | ₹ 7,004.27 Cr |
 | **KESCO** | 20 | 1,109,208 | 41,055 | 30,853 | 75.1% | ₹ 119.47 Cr | ₹ 114.48 Cr | ₹ 2,397.75 Cr |
 | **MVVNL** | 169 | 12,687,766 | 215,848 | 151,014 | 70.0% | ₹ 479.30 Cr | ₹ 495.49 Cr | ₹ 4,582.45 Cr |
