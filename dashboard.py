@@ -280,8 +280,11 @@ GRAN_CSV = os.path.join(OUTPUT_DIR, "mri_hv_granular_092026.csv")
 DOSSIERS_DIR = os.path.join(OUTPUT_DIR, "consumer_dossiers")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
+def get_file_mtime(path):
+    return os.path.getmtime(path) if os.path.exists(path) else 0
+
 @st.cache_data
-def load_datasets():
+def load_datasets(discom_mtime, div_mtime, gran_mtime):
     if not os.path.exists(DISCOM_CSV) or not os.path.exists(DIV_CSV) or not os.path.exists(GRAN_CSV):
         return None, None, None
     discom_df = pd.read_csv(DISCOM_CSV)
@@ -297,7 +300,11 @@ st.caption(
     "Paid Realization: `TOTAL_PAY_AMT`, CA: `INF_BILL == 'N'` & `0 <= CA <= LOAD * ₹10,000/Month`"
 )
 
-discom_df, div_df, gran_df = load_datasets()
+discom_df, div_df, gran_df = load_datasets(
+    get_file_mtime(DISCOM_CSV),
+    get_file_mtime(DIV_CSV),
+    get_file_mtime(GRAN_CSV)
+)
 
 if discom_df is None or div_df is None or gran_df is None:
     st.warning("⚠️ Processed summary datasets not found in `output/`. Please run the extraction pipeline first.")
@@ -322,6 +329,10 @@ def init_dim_choices(dim, all_options):
     key = f"user_choices_{dim}"
     if key not in st.session_state:
         st.session_state[key] = {opt: True for opt in all_options}
+    else:
+        # Reconcile with active dataset: preserve choices, add new options as True, prune stale options
+        existing = st.session_state[key]
+        st.session_state[key] = {opt: existing.get(opt, True) for opt in all_options}
     return st.session_state[key]
 
 choices_discom = init_dim_choices("discom", discom_master)
