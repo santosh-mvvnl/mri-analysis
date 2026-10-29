@@ -546,27 +546,105 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
     return active_selected
 
+def compute_bidirectional_admin_options(gran_df, discom_master, zone_master, circle_master, div_master):
+    """
+    Computes available options for administrative levels (DISCOM, ZONE, CIRCLE, DIVISION)
+    using full bidirectional (upstream and downstream) cross-filtering.
+    Whenever any downstream or upstream dimension is narrowed by the user,
+    all other related administrative dimensions automatically adapt their available options.
+    """
+    choices_discom = st.session_state.get("user_choices_discom", {})
+    choices_zone = st.session_state.get("user_choices_zone", {})
+    choices_circle = st.session_state.get("user_choices_circle", {})
+    choices_div = st.session_state.get("user_choices_div", {})
+
+    sel_discoms = {opt for opt, val in choices_discom.items() if val}
+    sel_zones = {opt for opt, val in choices_zone.items() if val}
+    sel_circles = {opt for opt, val in choices_circle.items() if val}
+    sel_divs = {opt for opt, val in choices_div.items() if val}
+
+    # A dimension is actively narrowed if user selected a strict subset of all UP options
+    is_discom_narrowed = (0 < len(sel_discoms) < len(discom_master))
+    is_zone_narrowed = (0 < len(sel_zones) < len(zone_master))
+    is_circle_narrowed = (0 < len(sel_circles) < len(circle_master))
+    is_div_narrowed = (0 < len(sel_divs) < len(div_master))
+
+    # 1. Available DISCOMs: constrained by actively narrowed downstream (zone, circle, div)
+    mask_discom = pd.Series(True, index=gran_df.index)
+    discom_constrained = False
+    if is_div_narrowed:
+        mask_discom &= gran_df["division_name"].isin(sel_divs)
+        discom_constrained = True
+    if is_circle_narrowed:
+        mask_circle_temp = gran_df["circle"].isin(sel_circles)
+        mask_discom &= mask_circle_temp
+        discom_constrained = True
+    if is_zone_narrowed:
+        mask_zone_temp = gran_df["zone"].isin(sel_zones)
+        mask_discom &= mask_zone_temp
+        discom_constrained = True
+    avail_discoms = sorted(gran_df[mask_discom]["discom"].dropna().unique().tolist()) if discom_constrained else discom_master
+
+    # 2. Available ZONES: constrained by actively narrowed (discom, circle, div)
+    mask_zone = pd.Series(True, index=gran_df.index)
+    zone_constrained = False
+    if is_div_narrowed:
+        mask_zone &= gran_df["division_name"].isin(sel_divs)
+        zone_constrained = True
+    if is_circle_narrowed:
+        mask_zone &= gran_df["circle"].isin(sel_circles)
+        zone_constrained = True
+    if is_discom_narrowed:
+        mask_zone &= gran_df["discom"].isin(sel_discoms)
+        zone_constrained = True
+    avail_zones = sorted(gran_df[mask_zone]["zone"].dropna().unique().tolist()) if zone_constrained else zone_master
+
+    # 3. Available CIRCLES: constrained by actively narrowed (discom, zone, div)
+    mask_circle = pd.Series(True, index=gran_df.index)
+    circle_constrained = False
+    if is_div_narrowed:
+        mask_circle &= gran_df["division_name"].isin(sel_divs)
+        circle_constrained = True
+    if is_zone_narrowed:
+        mask_circle &= gran_df["zone"].isin(sel_zones)
+        circle_constrained = True
+    if is_discom_narrowed:
+        mask_circle &= gran_df["discom"].isin(sel_discoms)
+        circle_constrained = True
+    avail_circles = sorted(gran_df[mask_circle]["circle"].dropna().unique().tolist()) if circle_constrained else circle_master
+
+    # 4. Available DIVISIONS: constrained by actively narrowed upstream (discom, zone, circle)
+    mask_div = pd.Series(True, index=gran_df.index)
+    div_constrained = False
+    if is_circle_narrowed:
+        mask_div &= gran_df["circle"].isin(sel_circles)
+        div_constrained = True
+    if is_zone_narrowed:
+        mask_div &= gran_df["zone"].isin(sel_zones)
+        div_constrained = True
+    if is_discom_narrowed:
+        mask_div &= gran_df["discom"].isin(sel_discoms)
+        div_constrained = True
+    avail_divs = sorted(gran_df[mask_div]["division_name"].dropna().unique().tolist()) if div_constrained else div_master
+
+    return avail_discoms, avail_zones, avail_circles, avail_divs
+
 # ----------------- 1. CONTEXTUAL DROPDOWN FILTERS ABOVE SUMMARIES (RULE #7) -----------------
 with st.container():
     st.markdown("#### 🔍 Contextual Navigation & Administrative Filters")
     
-    # Row 1: Administrative Hierarchy (Strict Upstream Cascading)
+    # Row 1: Administrative Hierarchy (Bidirectional Upstream & Downstream Cascading)
+    avail_discoms, avail_zones, avail_circles, avail_divs = compute_bidirectional_admin_options(
+        gran_df, discom_master, zone_master, circle_master, div_master
+    )
+
     f_c1, f_c2, f_c3, f_c4 = st.columns(4)
     with f_c1:
-        active_discoms = render_hierarchical_checkbox_dropdown("1. DISCOMs", discom_master, "discom")
-
-    # Downstream ZONES strictly in accordance with selected DISCOMs
-    avail_zones = sorted(gran_df[gran_df["discom"].isin(active_discoms)]["zone"].dropna().unique().tolist()) if active_discoms else []
+        active_discoms = render_hierarchical_checkbox_dropdown("1. DISCOMs", avail_discoms, "discom")
     with f_c2:
         active_zones = render_hierarchical_checkbox_dropdown("2. ZONES", avail_zones, "zone")
-
-    # Downstream CIRCLES strictly in accordance with selected DISCOMs & ZONES
-    avail_circles = sorted(gran_df[gran_df["discom"].isin(active_discoms) & gran_df["zone"].isin(active_zones)]["circle"].dropna().unique().tolist()) if (active_discoms and active_zones) else []
     with f_c3:
         active_circles = render_hierarchical_checkbox_dropdown("3. CIRCLES", avail_circles, "circle")
-
-    # Downstream DIVISIONS strictly in accordance with selected DISCOMs, ZONES & CIRCLES
-    avail_divs = sorted(gran_df[gran_df["discom"].isin(active_discoms) & gran_df["zone"].isin(active_zones) & gran_df["circle"].isin(active_circles)]["division_name"].dropna().unique().tolist()) if (active_discoms and active_zones and active_circles) else []
     with f_c4:
         active_divs = render_hierarchical_checkbox_dropdown("4. DIVISIONS", avail_divs, "div")
 
