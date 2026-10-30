@@ -7,6 +7,7 @@ import textwrap
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import numpy as np
 
 def render_html(raw_html: str):
     """Cleanly renders raw HTML without markdown code-block interception."""
@@ -550,31 +551,33 @@ def compute_omnidirectional_filter_options(gran_df, dim_configs):
     """
     Computes available options across all 7 filter dimensions
     (DISCOM, ZONE, CIRCLE, DIVISION, LOAD CATEGORY, SUPPLY TYPE, CONNECTION STATUS)
-    using omni-directional (universal bidirectional) cross-filtering.
-    Whenever any filter is narrowed by the user, all other related dimensions
-    dynamically adapt their available options based on qualifying data in scope.
+    using high-performance omni-directional (universal bidirectional) cross-filtering (Rule #12).
+    Pre-computes single-pass boolean masks and combines them with vectorized NumPy operations
+    for sub-second responsiveness without compromising filtering integrity.
     """
     active_selections = {}
     is_narrowed = {}
+    dim_masks = {}
 
     for k, cfg in dim_configs.items():
         choices = st.session_state.get(f"user_choices_{k}", {})
         sel = {opt for opt, val in choices.items() if val}
         active_selections[k] = sel
-        # Narrowed if user selected a strict subset of available master options
-        is_narrowed[k] = (len(sel) < len(cfg["master"]))
+        narrowed = (len(sel) < len(cfg["master"]))
+        is_narrowed[k] = narrowed
+        if narrowed:
+            dim_masks[k] = gran_df[cfg["col"]].isin(sel).to_numpy()
 
+    narrowed_keys = [k for k in dim_configs if is_narrowed[k]]
     avail = {}
+
     for target_k, target_cfg in dim_configs.items():
-        mask = pd.Series(True, index=gran_df.index)
-        is_constrained = False
-        for other_k, other_cfg in dim_configs.items():
-            if other_k != target_k and is_narrowed[other_k]:
-                mask &= gran_df[other_cfg["col"]].isin(active_selections[other_k])
-                is_constrained = True
-        
-        if is_constrained:
-            avail[target_k] = sorted(gran_df[mask][target_cfg["col"]].dropna().unique().tolist())
+        other_masks = [dim_masks[k] for k in narrowed_keys if k != target_k]
+        if other_masks:
+            mask = other_masks[0] if len(other_masks) == 1 else np.logical_and.reduce(other_masks)
+            col_vals = gran_df[target_cfg["col"]].to_numpy()
+            sub_vals = col_vals[mask]
+            avail[target_k] = sorted(pd.unique(sub_vals[pd.notna(sub_vals)]).tolist())
         else:
             avail[target_k] = target_cfg["master"]
 
@@ -622,16 +625,29 @@ with st.container():
             st.session_state.clear()
             st.rerun()
 
-# Apply active selections simultaneously
-df_filtered = gran_df[
-    gran_df["discom"].isin(active_discoms) &
-    gran_df["zone"].isin(active_zones) &
-    gran_df["circle"].isin(active_circles) &
-    gran_df["division_name"].isin(active_divs) &
-    gran_df["load_category"].isin(active_load_cats) &
-    gran_df["supply_type"].isin(active_supply_types) &
-    gran_df["con_status"].isin(active_statuses)
-]
+# Apply active selections simultaneously using fast narrowed-only NumPy filtering (Rule #12)
+filter_conditions = []
+if len(active_discoms) < len(discom_master):
+    filter_conditions.append(gran_df["discom"].isin(active_discoms).to_numpy())
+if len(active_zones) < len(zone_master):
+    filter_conditions.append(gran_df["zone"].isin(active_zones).to_numpy())
+if len(active_circles) < len(circle_master):
+    filter_conditions.append(gran_df["circle"].isin(active_circles).to_numpy())
+if len(active_divs) < len(div_master):
+    filter_conditions.append(gran_df["division_name"].isin(active_divs).to_numpy())
+if len(active_load_cats) < len(load_cat_master):
+    filter_conditions.append(gran_df["load_category"].isin(active_load_cats).to_numpy())
+if len(active_supply_types) < len(supply_type_master):
+    filter_conditions.append(gran_df["supply_type"].isin(active_supply_types).to_numpy())
+if len(active_statuses) < len(status_master):
+    filter_conditions.append(gran_df["con_status"].isin(active_statuses).to_numpy())
+
+if not filter_conditions:
+    df_filtered = gran_df
+elif len(filter_conditions) == 1:
+    df_filtered = gran_df[filter_conditions[0]]
+else:
+    df_filtered = gran_df[np.logical_and.reduce(filter_conditions)]
 
 st.markdown("---")
 
@@ -756,15 +772,15 @@ with tab1:
         "total_outstanding": "sum"
     }).sort_values(by="matching_consumers", ascending=False)
 
-    # Build HTML table with clickable hyperlinks
+    # Build HTML table with clickable hyperlinks using fast itertuples
     table_rows_html = []
-    for _, row in discom_agg.iterrows():
-        d_name = str(row["discom"])
-        m_cnt = int(row["matching_consumers"])
-        p_cnt = int(row["paying_consumers"])
-        p_amt = float(row["total_paid_amt"])
-        c_amt = float(row["current_assessment"])
-        o_amt = float(row["total_outstanding"])
+    for row in discom_agg.itertuples(index=False):
+        d_name = str(row.discom)
+        m_cnt = int(row.matching_consumers)
+        p_cnt = int(row.paying_consumers)
+        p_amt = float(row.total_paid_amt)
+        c_amt = float(row.current_assessment)
+        o_amt = float(row.total_outstanding)
         comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
         p_cr = p_amt / 1e7
@@ -917,20 +933,20 @@ with tab2:
 
     st.write(f"Showing **{format_in(len(div_agg))}** matching divisions:")
 
-    # Build HTML table for division rows
+    # Build HTML table for division rows using fast itertuples
     div_rows_html = []
-    for _, row in div_agg.iterrows():
-        d_discom = str(row["discom"])
-        d_zone = str(row["zone"])
-        d_circle = str(row["circle"])
-        d_code = str(row["division_code"])
-        d_name = str(row["division_name"])
-        d_dist = str(row["district"])
-        m_cnt = int(row["matching_consumers"])
-        p_cnt = int(row["paying_consumers"])
-        p_amt = float(row["total_paid_amt"])
-        c_amt = float(row["current_assessment"])
-        o_amt = float(row["total_outstanding"])
+    for row in div_agg.itertuples(index=False):
+        d_discom = str(row.discom)
+        d_zone = str(row.zone)
+        d_circle = str(row.circle)
+        d_code = str(row.division_code)
+        d_name = str(row.division_name)
+        d_dist = str(row.district)
+        m_cnt = int(row.matching_consumers)
+        p_cnt = int(row.paying_consumers)
+        p_amt = float(row.total_paid_amt)
+        c_amt = float(row.current_assessment)
+        o_amt = float(row.total_outstanding)
         comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
         p_cr = p_amt / 1e7
@@ -1074,13 +1090,13 @@ with tab3:
         }).sort_values(by="matching_consumers", ascending=False)
 
         load_rows_html = []
-        for _, row in load_agg.iterrows():
-            l_cat = str(row["load_category"])
-            m_cnt = int(row["matching_consumers"])
-            p_cnt = int(row["paying_consumers"])
-            p_amt = float(row["total_paid_amt"]) / 1e7
-            c_amt = float(row["current_assessment"]) / 1e7
-            o_amt = float(row["total_outstanding"]) / 1e7
+        for row in load_agg.itertuples(index=False):
+            l_cat = str(row.load_category)
+            m_cnt = int(row.matching_consumers)
+            p_cnt = int(row.paying_consumers)
+            p_amt = float(row.total_paid_amt) / 1e7
+            c_amt = float(row.current_assessment) / 1e7
+            o_amt = float(row.total_outstanding) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
             slug = l_cat.replace(" ", "_")
@@ -1158,12 +1174,12 @@ with tab3:
         }).sort_values(by="matching_consumers", ascending=False)
 
         cs_rows_html = []
-        for _, row in cs_agg.iterrows():
-            cs_val = str(row["con_status"])
-            m_cnt = int(row["matching_consumers"])
-            p_cnt = int(row["paying_consumers"])
-            p_amt = float(row["total_paid_amt"]) / 1e7
-            o_amt = float(row["total_outstanding"]) / 1e7
+        for row in cs_agg.itertuples(index=False):
+            cs_val = str(row.con_status)
+            m_cnt = int(row.matching_consumers)
+            p_cnt = int(row.paying_consumers)
+            p_amt = float(row.total_paid_amt) / 1e7
+            o_amt = float(row.total_outstanding) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
             c_cs = make_cell_link(f"<b>{cs_val}</b>", gt_m_link, gt_m_fname)
@@ -1228,13 +1244,13 @@ with tab3:
     }).sort_values(by="matching_consumers", ascending=False).head(30)
 
     st_rows_html = []
-    for _, row in st_agg.iterrows():
-        st_code = str(row["supply_type"])
-        m_cnt = int(row["matching_consumers"])
-        p_cnt = int(row["paying_consumers"])
-        p_amt = float(row["total_paid_amt"]) / 1e7
-        c_amt = float(row["current_assessment"]) / 1e7
-        o_amt = float(row["total_outstanding"]) / 1e7
+    for row in st_agg.itertuples(index=False):
+        st_code = str(row.supply_type)
+        m_cnt = int(row.matching_consumers)
+        p_cnt = int(row.paying_consumers)
+        p_amt = float(row.total_paid_amt) / 1e7
+        c_amt = float(row.current_assessment) / 1e7
+        o_amt = float(row.total_outstanding) / 1e7
         comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
         c_st = make_cell_link(f"<b>{st_code}</b>", gt_m_link, gt_m_fname)
