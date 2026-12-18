@@ -275,7 +275,7 @@ render_html("""
 """)
 
 # ----------------- DIRECTORIES & FILE PATHS -----------------
-BASE_DIR = os.path.dirname(__file__)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 DISCOM_CSV = os.path.join(OUTPUT_DIR, "discom_summary_092026.csv")
 DIV_CSV = os.path.join(OUTPUT_DIR, "division_summary_092026.csv")
@@ -289,7 +289,7 @@ def get_file_mtime(path):
 
 def browse_for_master_folder(initial_dir: str = "") -> str:
     """Open a native folder selection dialog in an isolated child process."""
-    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else BASE_DIR
+    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else (BASE_DIR or os.getcwd())
     picker_script = (
         "import os, sys, tkinter as tk; "
         "from tkinter import filedialog; "
@@ -322,7 +322,7 @@ def run_extraction_pipeline(master_dir: str):
             "--input-dir", master_dir,
             "--output-dir", OUTPUT_DIR
         ],
-        cwd=BASE_DIR,
+        cwd=BASE_DIR or os.getcwd(),
         capture_output=True,
         text=True
     )
