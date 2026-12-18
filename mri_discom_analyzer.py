@@ -26,8 +26,11 @@ import sys
 import glob
 import gzip
 import csv
+import json
 import time
+import shutil
 import argparse
+from datetime import datetime
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import defaultdict
@@ -272,6 +275,10 @@ def process_file(args_tuple):
     # Slices: (supply_type, load_cat, con_status) -> metrics
     slices = defaultdict(lambda: [0, 0, 0.0, 0, 0.0, 0.0])
     matching_consumer_rows = []
+    paying_consumer_rows = []
+    ca_consumer_rows = []
+    outstanding_consumer_rows = []
+    header = None
     
     try:
         with gzip.open(file_path, "rt", encoding="utf-8", errors="ignore") as f:
@@ -384,20 +391,38 @@ def process_file(args_tuple):
                                     div_info["district"],
                                     load_cat
                                 ]
-                                matching_consumer_rows.append(hierarchy_prefix + parts)
+                                full_row = hierarchy_prefix + parts
+                                matching_consumer_rows.append(full_row)
+                                if is_paying:
+                                    paying_consumer_rows.append(full_row)
+                                if is_ca_valid:
+                                    ca_consumer_rows.append(full_row)
+                                if tot_amt > 0.0:
+                                    outstanding_consumer_rows.append(full_row)
 
-        # Write division consumer dossier if any matching consumers exist
-        if matching_consumer_rows and dossiers_dir:
+        # Write division consumer dossiers (matching, paying, ca, outstanding) for strict 1:1 parity
+        if dossiers_dir and header:
             os.makedirs(dossiers_dir, exist_ok=True)
-            dossier_path = os.path.join(dossiers_dir, f"{div_code}_consumers.csv.gz")
             extended_header = [
                 "DISCOM_MAPPED", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE_MAPPED", 
                 "DIVISION_NAME", "DISTRICT_MAPPED", "LOAD_CATEGORY_MAPPED"
             ] + header
-            with gzip.open(dossier_path, "wt", newline="", encoding="utf-8") as out_f:
-                writer = csv.writer(out_f)
-                writer.writerow(extended_header)
-                writer.writerows(matching_consumer_rows)
+            variants = {
+                "matching": matching_consumer_rows,
+                "paying": paying_consumer_rows,
+                "ca": ca_consumer_rows,
+                "outstanding": outstanding_consumer_rows,
+            }
+            for suffix, rows_list in variants.items():
+                variant_path = os.path.join(dossiers_dir, f"{div_code}_{suffix}.csv.gz")
+                with gzip.open(variant_path, "wt", newline="", encoding="utf-8", compresslevel=5) as out_f:
+                    writer = csv.writer(out_f)
+                    writer.writerow(extended_header)
+                    if rows_list:
+                        writer.writerows(rows_list)
+            matching_path = os.path.join(dossiers_dir, f"{div_code}_matching.csv.gz")
+            consumers_path = os.path.join(dossiers_dir, f"{div_code}_consumers.csv.gz")
+            shutil.copy2(matching_path, consumers_path)
 
     except Exception as e:
         print(f"Error processing {file_name}: {e}", file=sys.stderr)
@@ -430,6 +455,12 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
     dossiers_dir = os.path.join(args.output_dir, "consumer_dossiers")
     os.makedirs(dossiers_dir, exist_ok=True)
+    # Remove stale dossier archives from earlier runs before writing fresh month dossiers
+    for old_gz in glob.glob(os.path.join(dossiers_dir, "*.csv.gz")):
+        try:
+            os.remove(old_gz)
+        except OSError:
+            pass
     
     # 1. Load Division Mapping & Prefix Evaluators
     div_mapping, evaluators = load_division_mapping(args.mapping_file)
@@ -668,53 +699,141 @@ def main():
         writer.writerows(granular_records)
     print(f"[Saved] Granular Multi-Dimensional CSV: {os.path.abspath(gran_csv_path)}")
 
-    # 4. Build Consolidated DISCOM & Statewide Dossiers
+    # 4. Build Consolidated DISCOM, Load Category & Statewide Dossiers
     build_consolidated_dossiers(dossiers_dir, division_records)
 
+    # 5. Save Run Metadata (authentic billing month & source folder)
+    period_label, period_code = infer_billing_period(division_records, input_dir)
+    metadata = {
+        "master_data_dir": os.path.abspath(input_dir),
+        "billing_month_label": period_label,
+        "billing_period_code": period_code,
+        "processed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "files_processed": grand_files,
+        "total_records_scanned": grand_rows,
+        "matching_consumers": grand_consumers,
+        "paying_consumers": grand_paying,
+        "total_paid_cr": round(grand_paid_cr, 2),
+        "current_assessment_cr": round(grand_ca_cr, 2),
+        "total_outstanding_cr": round(grand_out_cr, 2),
+    }
+    meta_path = os.path.join(args.output_dir, "run_metadata.json")
+    with open(meta_path, "w", encoding="utf-8") as mf:
+        json.dump(metadata, mf, indent=2)
+    print(f"[Saved] Run Metadata: {os.path.abspath(meta_path)} ({period_label})")
+
+
+MONTH_ABBR_MAP = {
+    "JAN": ("January", "01"), "FEB": ("February", "02"), "MAR": ("March", "03"),
+    "APR": ("April", "04"), "MAY": ("May", "05"), "JUN": ("June", "06"),
+    "JUL": ("July", "07"), "AUG": ("August", "08"), "SEP": ("September", "09"),
+    "OCT": ("October", "10"), "NOV": ("November", "11"), "DEC": ("December", "12"),
+}
+
+
+def infer_billing_period(division_records, input_dir: str):
+    """Infer billing month/year authentically from processed source filenames or folder name."""
+    counts = defaultdict(int)
+    for rec in division_records:
+        fname = str(rec.get("file_name", ""))
+        m = re.search(r"_(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[_-]?(\d{4})", fname, re.IGNORECASE)
+        if m:
+            counts[(m.group(1).upper(), m.group(2))] += 1
+
+    if counts:
+        (mon_abbr, year_str), _ = max(counts.items(), key=lambda kv: kv[1])
+        mon_full, mon_num = MONTH_ABBR_MAP[mon_abbr]
+        return f"{mon_full} {year_str}", f"{mon_num}{year_str}"
+
+    folder_name = os.path.basename(os.path.normpath(input_dir))
+    m_dir = re.match(r"^(0[1-9]|1[0-2])(\d{4})$", folder_name)
+    if m_dir:
+        mon_num, year_str = m_dir.group(1), m_dir.group(2)
+        for full_name, num in MONTH_ABBR_MAP.values():
+            if num == mon_num:
+                return f"{full_name} {year_str}", folder_name
+
+    return folder_name or "Selected Source", folder_name or "-"
+
+
 def build_consolidated_dossiers(dossiers_dir, division_records):
-    """Aggregates individual division dossiers into DISCOM and Statewide archives."""
-    import glob
-    print("\nGenerating consolidated DISCOM and Statewide superset dossiers...")
+    """Aggregates individual division dossiers into DISCOM, Load Category, and Statewide archives."""
+    print("\nGenerating consolidated DISCOM, Load Category, and Statewide superset dossiers...")
     div_to_discom = {r["division_code"]: r["discom"] for r in division_records if r.get("discom") != "TOTAL"}
     discoms = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
-    
-    writers = {}
+    load_slugs = {
+        "5 to 9 kW": "5_to_9_kW",
+        "Above 9 to 50 kW": "Above_9_to_50_kW",
+        "Above 50 kW": "Above_50_kW",
+    }
+    variants = ["matching", "paying", "ca", "outstanding"]
+
+    for suffix in variants:
+        discom_writers = {
+            d: gzip.open(os.path.join(dossiers_dir, f"{d}_{suffix}.csv.gz"), "wt", newline="", encoding="utf-8", compresslevel=5)
+            for d in discoms
+        }
+        load_writers = {
+            slug: gzip.open(os.path.join(dossiers_dir, f"{slug}_{suffix}.csv.gz"), "wt", newline="", encoding="utf-8", compresslevel=5)
+            for slug in load_slugs.values()
+        }
+        state_path = os.path.join(dossiers_dir, f"ALL_UP_{suffix}.csv.gz")
+        state_writer = gzip.open(state_path, "wt", newline="", encoding="utf-8", compresslevel=5)
+
+        discom_hdr_written = {d: False for d in discoms}
+        load_hdr_written = {slug: False for slug in load_slugs.values()}
+        state_hdr_written = False
+
+        pattern = os.path.join(dossiers_dir, f"DIV*_{suffix}.csv.gz")
+        for fpath in sorted(glob.glob(pattern)):
+            fname = os.path.basename(fpath)
+            div_code = fname[: -len(f"_{suffix}.csv.gz")]
+            discom = div_to_discom.get(div_code)
+            if not discom or discom not in discom_writers:
+                continue
+
+            dw = discom_writers[discom]
+            with gzip.open(fpath, "rt", encoding="utf-8") as f_in:
+                hdr = f_in.readline()
+                if not hdr:
+                    continue
+                if not discom_hdr_written[discom]:
+                    dw.write(hdr)
+                    discom_hdr_written[discom] = True
+                if not state_hdr_written:
+                    state_writer.write(hdr)
+                    state_hdr_written = True
+                for slug in load_slugs.values():
+                    if not load_hdr_written[slug]:
+                        load_writers[slug].write(hdr)
+                        load_hdr_written[slug] = True
+
+                for line in f_in:
+                    dw.write(line)
+                    state_writer.write(line)
+                    # Determine load category (7th column) safely
+                    row_cols = next(csv.reader([line]), None)
+                    if row_cols and len(row_cols) > 6:
+                        slug = load_slugs.get(row_cols[6])
+                        if slug:
+                            load_writers[slug].write(line)
+
+        for w in discom_writers.values():
+            w.close()
+        for w in load_writers.values():
+            w.close()
+        state_writer.close()
+
+    # Keep *_consumers.csv.gz aliases synchronized with *_matching.csv.gz
     for d in discoms:
-        p = os.path.join(dossiers_dir, f"{d}_consumers.csv.gz")
-        writers[d] = gzip.open(p, "wt", newline="", encoding="utf-8")
-    
-    state_path = os.path.join(dossiers_dir, "ALL_UP_consumers.csv.gz")
-    state_writer = gzip.open(state_path, "wt", newline="", encoding="utf-8")
-    
-    header_written = {d: False for d in discoms}
-    state_header_written = False
+        src = os.path.join(dossiers_dir, f"{d}_matching.csv.gz")
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(dossiers_dir, f"{d}_consumers.csv.gz"))
+    all_up_src = os.path.join(dossiers_dir, "ALL_UP_matching.csv.gz")
+    if os.path.exists(all_up_src):
+        shutil.copy2(all_up_src, os.path.join(dossiers_dir, "ALL_UP_consumers.csv.gz"))
 
-    files = glob.glob(os.path.join(dossiers_dir, "DIV*.csv.gz"))
-    for fpath in files:
-        fname = os.path.basename(fpath)
-        div_code = fname.replace("_consumers.csv.gz", "")
-        discom = div_to_discom.get(div_code)
-        if not discom or discom not in writers:
-            continue
-
-        w = writers[discom]
-        with gzip.open(fpath, "rt", encoding="utf-8") as f_in:
-            hdr = f_in.readline()
-            if not header_written[discom]:
-                w.write(hdr)
-                header_written[discom] = True
-            if not state_header_written:
-                state_writer.write(hdr)
-                state_header_written = True
-
-            for line in f_in:
-                w.write(line)
-                state_writer.write(line)
-
-    for w in writers.values():
-        w.close()
-    state_writer.close()
-    print(f"[Saved] Consolidated DISCOM & Statewide Dossiers in: {os.path.abspath(dossiers_dir)}")
+    print(f"[Saved] Consolidated DISCOM, Load Category & Statewide Dossiers in: {os.path.abspath(dossiers_dir)}")
 
 if __name__ == "__main__":
     main()

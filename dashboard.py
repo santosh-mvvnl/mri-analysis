@@ -1,11 +1,14 @@
 import os
+import re
 import sys
 import io
 import gzip
+import json
 import base64
 import html
 import textwrap
 import subprocess
+from datetime import datetime
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -280,6 +283,7 @@ OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 DISCOM_CSV = os.path.join(OUTPUT_DIR, "discom_summary_092026.csv")
 DIV_CSV = os.path.join(OUTPUT_DIR, "division_summary_092026.csv")
 GRAN_CSV = os.path.join(OUTPUT_DIR, "mri_hv_granular_092026.csv")
+METADATA_JSON = os.path.join(OUTPUT_DIR, "run_metadata.json")
 DOSSIERS_DIR = os.path.join(OUTPUT_DIR, "consumer_dossiers")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
@@ -396,6 +400,9 @@ def render_master_data_selector(key_prefix: str, run_label: str, in_sidebar: boo
             ok, log_output = run_extraction_pipeline(selected_dir)
         if ok:
             load_datasets.clear()
+            saved_dir = st.session_state.get("master_data_dir", selected_dir)
+            st.session_state.clear()
+            st.session_state["master_data_dir"] = saved_dir
             st.success("Extraction completed successfully.")
             st.rerun()
         else:
@@ -413,22 +420,76 @@ def load_datasets(discom_mtime, div_mtime, gran_mtime):
     gran_df = pd.read_csv(GRAN_CSV)
     return discom_df, div_df, gran_df
 
-# ----------------- APP HEADER -----------------
-st.title("⚡ UPPCL Master Billing Analysis — MRI & HV Cycles")
-st.caption(
-    "Billing Month: **September 2026 (092026)** | "
-    "Criteria: `OPR_FLG == 'Y'`, `LOAD >= 5 kW`, `BILL_CYC_CD in ('MRI', 'HV')`, "
-    "Paid Realization: `TOTAL_PAY_AMT`, CA: `INF_BILL == 'N'` & `0 <= CA <= LOAD * ₹10,000/Month`"
-)
+
+_MONTH_ABBR = {
+    "JAN": ("January", "01"), "FEB": ("February", "02"), "MAR": ("March", "03"),
+    "APR": ("April", "04"), "MAY": ("May", "05"), "JUN": ("June", "06"),
+    "JUL": ("July", "07"), "AUG": ("August", "08"), "SEP": ("September", "09"),
+    "OCT": ("October", "10"), "NOV": ("November", "11"), "DEC": ("December", "12"),
+}
+
+
+def get_active_run_metadata(div_df):
+    """Load run metadata from run_metadata.json or infer authentically from division summary filenames."""
+    meta = {}
+    if os.path.exists(METADATA_JSON):
+        try:
+            with open(METADATA_JSON, "r", encoding="utf-8") as mf:
+                meta = json.load(mf) or {}
+        except Exception:
+            meta = {}
+
+    if not meta.get("billing_month_label") and div_df is not None and "file_name" in div_df.columns:
+        counts = {}
+        for fname in div_df["file_name"].dropna().astype(str):
+            m = re.search(r"_(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[_-]?(\d{4})", fname, re.IGNORECASE)
+            if m:
+                key = (m.group(1).upper(), m.group(2))
+                counts[key] = counts.get(key, 0) + 1
+        if counts:
+            (mon_abbr, year_str), _ = max(counts.items(), key=lambda kv: kv[1])
+            mon_full, mon_num = _MONTH_ABBR[mon_abbr]
+            meta["billing_month_label"] = f"{mon_full} {year_str}"
+            meta["billing_period_code"] = f"{mon_num}{year_str}"
+
+    if not meta.get("processed_at"):
+        discom_mt = get_file_mtime(DISCOM_CSV)
+        if discom_mt:
+            meta["processed_at"] = datetime.fromtimestamp(discom_mt).strftime("%Y-%m-%d %H:%M:%S")
+
+    return meta
+
 
 discom_df, div_df, gran_df = load_datasets(
     get_file_mtime(DISCOM_CSV),
     get_file_mtime(DIV_CSV),
     get_file_mtime(GRAN_CSV)
 )
+run_meta = get_active_run_metadata(div_df)
+billing_month_label = run_meta.get("billing_month_label") or "Master Billing Dataset"
+billing_period_code = run_meta.get("billing_period_code") or ""
+billing_badge = f"{billing_month_label} ({billing_period_code})" if billing_period_code else billing_month_label
+
+if "master_data_dir" not in st.session_state and run_meta.get("master_data_dir"):
+    st.session_state["master_data_dir"] = run_meta["master_data_dir"]
+
+# ----------------- APP HEADER -----------------
+st.title("⚡ UPPCL Master Billing Analysis — MRI & HV Cycles")
+st.caption(
+    f"Billing Month: **{billing_badge}** | "
+    "Criteria: `OPR_FLG == 'Y'`, `LOAD >= 5 kW`, `BILL_CYC_CD in ('MRI', 'HV')`, "
+    "Paid Realization: `TOTAL_PAY_AMT`, CA: `INF_BILL == 'N'` & `0 <= CA <= LOAD * ₹10,000/Month`"
+)
 
 with st.sidebar:
     st.markdown("### 📁 Master Data Source")
+    if div_df is not None:
+        loaded_info = f"**Loaded Month:** {billing_badge}"
+        if run_meta.get("processed_at"):
+            loaded_info += f"  \n**Updated:** `{run_meta['processed_at']}`"
+        if run_meta.get("master_data_dir"):
+            loaded_info += f"  \n**Source:** `{run_meta['master_data_dir']}`"
+        st.info(loaded_info)
     render_master_data_selector("sidebar_master", "🚀 Process Selected Folder", in_sidebar=True)
 
 if discom_df is None or div_df is None or gran_df is None:
@@ -1435,8 +1496,8 @@ with tab3:
 # ----------------- TAB 4: EXTRACTION CRITERIA & METHODOLOGY -----------------
 with tab4:
     st.subheader("Operational, Regulatory & Analytical Specifications")
-    active_master_label = st.session_state.get("master_data_dir") or "user-selected master data folder"
-    st.markdown(f"This platform rigorously evaluates the complete September 2026 UPPCL master billing registers (`{active_master_label}`):")
+    active_master_label = st.session_state.get("master_data_dir") or run_meta.get("master_data_dir") or "user-selected master data folder"
+    st.markdown(f"This platform rigorously evaluates the complete **{billing_badge}** UPPCL master billing registers (`{active_master_label}`):")
     st.markdown(r"""
     ### 1. Extraction Conditions
     1. **Operational Status (`OPR_FLG == 'Y'`):**
@@ -1449,7 +1510,7 @@ with tab4:
 
     ### 2. Financial Metrics & Formulas
     - **Total Paid Realization (`TOTAL_PAY_AMT`):**
-      - Sum of all payment receipts realized during September 2026.
+      - Sum of all payment receipts realized during the selected billing cycle.
     - **Current Assessment (`CURRENT_ASSESSMENT`):**
       - **Normal Bills Only:** Evaluates connections with `INF_BILL == 'N'` (excludes infructuous bills `INF_BILL != 'N'`).
       - **Dynamic Outlier Ceiling:** Excludes negative adjustments and values exceeding $\text{LOAD} \times ₹10,000$ per month ($0 \le \text{CA} \le \text{LOAD} \times 10,000$).
