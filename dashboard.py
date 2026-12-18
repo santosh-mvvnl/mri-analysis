@@ -1,9 +1,11 @@
 import os
+import sys
 import io
 import gzip
 import base64
 import html
 import textwrap
+import subprocess
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -284,6 +286,124 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 def get_file_mtime(path):
     return os.path.getmtime(path) if os.path.exists(path) else 0
 
+
+def browse_for_master_folder(initial_dir: str = "") -> str:
+    """Open a native folder selection dialog in an isolated child process."""
+    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else BASE_DIR
+    picker_script = (
+        "import os, sys, tkinter as tk; "
+        "from tkinter import filedialog; "
+        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); root.update(); "
+        "d = filedialog.askdirectory(title='Select Master Data Folder', initialdir=sys.argv[1]); "
+        "root.destroy(); "
+        "print(os.path.normpath(d) if d else '')"
+    )
+    try:
+        res = subprocess.run(
+            [sys.executable, "-c", picker_script, start_dir],
+            capture_output=True,
+            text=True,
+            timeout=120
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def run_extraction_pipeline(master_dir: str):
+    """Execute mri_discom_analyzer.py against the user-selected master data folder."""
+    analyzer_path = os.path.join(BASE_DIR, "mri_discom_analyzer.py")
+    res = subprocess.run(
+        [
+            sys.executable,
+            analyzer_path,
+            "--input-dir", master_dir,
+            "--output-dir", OUTPUT_DIR
+        ],
+        cwd=BASE_DIR,
+        capture_output=True,
+        text=True
+    )
+    combined_log = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
+    return res.returncode == 0, combined_log
+
+
+def render_master_data_selector(key_prefix: str, run_label: str, in_sidebar: bool = False):
+    """Render a reusable folder-chooser and pipeline-runner for master data."""
+    input_key = f"{key_prefix}_path_input"
+    synced_key = f"{key_prefix}_synced_master"
+
+    current_master = st.session_state.get("master_data_dir", "")
+    if st.session_state.get(synced_key) != current_master:
+        st.session_state[input_key] = current_master
+        st.session_state[synced_key] = current_master
+    elif input_key not in st.session_state:
+        st.session_state[input_key] = current_master
+        st.session_state[synced_key] = current_master
+
+    def _sync_manual_path():
+        raw_val = st.session_state.get(input_key, "").strip().strip('"').strip("'")
+        normalized = os.path.normpath(raw_val) if raw_val else ""
+        st.session_state["master_data_dir"] = normalized
+        st.session_state[synced_key] = normalized
+
+    if in_sidebar:
+        st.text_input(
+            "Master Data Folder Path",
+            key=input_key,
+            placeholder="Choose or paste folder path...",
+            on_change=_sync_manual_path
+        )
+        if st.button("📂 Browse Folder", key=f"{key_prefix}_browse_btn", use_container_width=True):
+            chosen = browse_for_master_folder(st.session_state.get("master_data_dir", ""))
+            if chosen:
+                st.session_state["master_data_dir"] = chosen
+                st.rerun()
+            else:
+                st.info("No folder selected (or dialog unavailable). You can enter the folder path above.")
+    else:
+        col_path, col_browse = st.columns([4, 1])
+        with col_path:
+            st.text_input(
+                "Master Data Folder Path",
+                key=input_key,
+                placeholder="Click 'Browse Folder' or paste the master data folder path...",
+                on_change=_sync_manual_path
+            )
+        with col_browse:
+            st.write("")
+            st.write("")
+            if st.button("📂 Browse Folder", key=f"{key_prefix}_browse_btn", use_container_width=True):
+                chosen = browse_for_master_folder(st.session_state.get("master_data_dir", ""))
+                if chosen:
+                    st.session_state["master_data_dir"] = chosen
+                    st.rerun()
+                else:
+                    st.info("No folder selected (or dialog unavailable). Please type or paste the folder path.")
+
+    selected_dir = st.session_state.get("master_data_dir", "").strip()
+    is_valid_dir = bool(selected_dir and os.path.isdir(selected_dir))
+
+    if selected_dir and not is_valid_dir:
+        st.error(f"Folder not found: `{selected_dir}`")
+    elif not selected_dir:
+        st.caption("Please choose the folder where master data (DISCOM subfolders with `.csv.gz` files) is located.")
+
+    if st.button(run_label, key=f"{key_prefix}_run_btn", disabled=not is_valid_dir, use_container_width=in_sidebar):
+        with st.spinner(f"Processing master billing files from `{selected_dir}`..."):
+            ok, log_output = run_extraction_pipeline(selected_dir)
+        if ok:
+            load_datasets.clear()
+            st.success("Extraction completed successfully.")
+            st.rerun()
+        else:
+            st.error("Extraction failed. Check the output log below.")
+            if log_output:
+                st.code(log_output)
+
+
 @st.cache_data
 def load_datasets(discom_mtime, div_mtime, gran_mtime):
     if not os.path.exists(DISCOM_CSV) or not os.path.exists(DIV_CSV) or not os.path.exists(GRAN_CSV):
@@ -307,12 +427,13 @@ discom_df, div_df, gran_df = load_datasets(
     get_file_mtime(GRAN_CSV)
 )
 
+with st.sidebar:
+    st.markdown("### 📁 Master Data Source")
+    render_master_data_selector("sidebar_master", "🚀 Process Selected Folder", in_sidebar=True)
+
 if discom_df is None or div_df is None or gran_df is None:
-    st.warning("⚠️ Processed summary datasets not found in `output/`. Please run the extraction pipeline first.")
-    if st.button("Run Extraction Pipeline Now"):
-        with st.spinner("Processing 615 master billing files across 14 CPU cores..."):
-            os.system("python mri_discom_analyzer.py")
-            st.rerun()
+    st.warning("⚠️ Processed summary datasets not found in `output/`. Please choose the Master Data folder and run the extraction pipeline.")
+    render_master_data_selector("missing_master", "🚀 Run Extraction Pipeline Now", in_sidebar=False)
     st.stop()
 
 # ----------------- HIERARCHICAL CHECKBOX FILTERING & PERSISTENT USER CHOICE STORAGE -----------------
@@ -622,7 +743,10 @@ with st.container():
         st.write("")
         st.write("")
         if st.button("🔄 Reset All Filters", use_container_width=True):
+            saved_master_dir = st.session_state.get("master_data_dir", "")
             st.session_state.clear()
+            if saved_master_dir:
+                st.session_state["master_data_dir"] = saved_master_dir
             st.rerun()
 
 # Apply active selections simultaneously using fast narrowed-only NumPy filtering (Rule #12)
@@ -1311,9 +1435,9 @@ with tab3:
 # ----------------- TAB 4: EXTRACTION CRITERIA & METHODOLOGY -----------------
 with tab4:
     st.subheader("Operational, Regulatory & Analytical Specifications")
+    active_master_label = st.session_state.get("master_data_dir") or "user-selected master data folder"
+    st.markdown(f"This platform rigorously evaluates the complete September 2026 UPPCL master billing registers (`{active_master_label}`):")
     st.markdown(r"""
-    This platform rigorously evaluates the complete September 2026 UPPCL master billing registers (`D:\Master Data\092026`):
-
     ### 1. Extraction Conditions
     1. **Operational Status (`OPR_FLG == 'Y'`):**
        - Captures energized and active electrical connections across all 5 DISCOMs.

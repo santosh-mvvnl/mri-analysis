@@ -32,10 +32,58 @@ import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import defaultdict
 
-DEFAULT_BASE_DIR = r"D:\Master Data\092026"
 DEFAULT_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
 DISCOMS = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 DEFAULT_RATE_PER_KW = 10000.0  # Rs. 10,000 / kW / Month
+
+
+def choose_master_data_folder(initial_dir: str = "") -> str:
+    """
+    Prompt the user to select the folder containing master data.
+    Uses a native folder-picker dialog when available and falls back to console input.
+    """
+    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.getcwd()
+
+    while True:
+        selected_dir = ""
+        gui_used = False
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            root.update()
+            selected_dir = filedialog.askdirectory(
+                title="Select Master Data Folder",
+                initialdir=start_dir
+            ) or ""
+            root.destroy()
+            gui_used = True
+        except Exception:
+            gui_used = False
+
+        if not selected_dir:
+            if gui_used:
+                prompt = "No folder selected in dialog. Enter Master Data folder path (or press Enter to cancel): "
+            else:
+                prompt = "Enter Master Data folder path (or press Enter to cancel): "
+            try:
+                selected_dir = input(prompt).strip().strip('"').strip("'")
+            except EOFError:
+                selected_dir = ""
+
+            if not selected_dir:
+                print("Master data folder selection cancelled. Exiting.", file=sys.stderr)
+                sys.exit(0)
+
+        selected_dir = os.path.normpath(selected_dir)
+        if os.path.isdir(selected_dir):
+            return selected_dir
+
+        print(f"[Error] Selected path is not a valid directory: {selected_dir}", file=sys.stderr)
+        start_dir = os.getcwd()
 
 def normalize_discom(d: str) -> str:
     """Normalize DISCOM names across variants (e.g. PUVNL -> PuVVNL)."""
@@ -362,12 +410,21 @@ def process_file(args_tuple):
 
 def main():
     parser = argparse.ArgumentParser(description="UPPCL Master Billing MRI & HV Analysis with Superset Dossiers")
-    parser.add_argument("--input-dir", default=DEFAULT_BASE_DIR, help=f"Directory containing DISCOM folders (default: {DEFAULT_BASE_DIR})")
+    parser.add_argument("--input-dir", default=None, help="Directory containing DISCOM folders (if omitted, user is asked to choose the folder)")
     parser.add_argument("--output-dir", default="output", help="Directory where summary CSV files will be stored (default: output)")
     parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_FILE, help="Path to UPPCL Division Code Mapping.xlsx")
     parser.add_argument("--workers", type=int, default=min(14, os.cpu_count() or 4), help="Number of parallel worker processes")
     parser.add_argument("--rate-per-kw", type=float, default=DEFAULT_RATE_PER_KW, help=f"Outlier ceiling rate in Rs/kW/Month (default: {DEFAULT_RATE_PER_KW})")
     args = parser.parse_args()
+
+    if args.input_dir:
+        input_dir = os.path.normpath(args.input_dir.strip().strip('"').strip("'"))
+        if not os.path.isdir(input_dir):
+            print(f"[Error] Specified master data folder does not exist: {input_dir}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        print("Waiting for user to choose the Master Data folder...")
+        input_dir = choose_master_data_folder()
 
     start_time = time.time()
     os.makedirs(args.output_dir, exist_ok=True)
@@ -377,14 +434,14 @@ def main():
     # 1. Load Division Mapping & Prefix Evaluators
     div_mapping, evaluators = load_division_mapping(args.mapping_file)
 
-    print(f"Scanning base directory: {args.input_dir}")
+    print(f"Scanning base directory: {input_dir}")
     print("Filter: OPR_FLG == 'Y', LOAD >= 5, BILL_CYC_CD in ('MRI', 'HV')")
     print(f"Assessment Filter: INF_BILL == 'N' (Normal bills), 0 <= CURRENT_ASSESSMENT <= LOAD * Rs. {args.rate_per_kw:,.2f}/Month")
     print(f"Consumer Dossiers Directory: {os.path.abspath(dossiers_dir)}")
     
     all_files = []
     for d in DISCOMS:
-        d_path = os.path.join(args.input_dir, d)
+        d_path = os.path.join(input_dir, d)
         if os.path.exists(d_path):
             files = glob.glob(os.path.join(d_path, "*.csv.gz"))
             all_files.extend(files)
