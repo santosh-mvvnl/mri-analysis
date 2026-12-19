@@ -150,19 +150,27 @@ Implement omnidirectional cascading filters without compromising performance on 
 - **Root-Cause Bottleneck Resolution:** Fix the actual performance bottlenecks instead of disabling omnidirectional cascading or changing the expected filtering behavior. Report the measured results and any remaining limitations.
 - **Mandatory acceptance criterion:** Filters maintain sub-second responsiveness with full omnidirectional cascading, strict 1:1 count parity, and zero degradation as dataset volumes scale.
 
-### 13. Standalone CMD Execution and Portability
-Whenever a Python script (`.py`) is created, it must be designed as a **self-contained, independently executable file**.
+### 13. Standalone CMD Execution and File Naming Convention
+1. Whenever a Python script (`.py`) is created for independent execution through Windows CMD, it **must have `_standalone` as a suffix in its filename** for easy identification.
+2. The naming convention shall be:
+   - Standard project file: `billing_analysis.py`
+   - Standalone executable file: `billing_analysis_standalone.py`
+3. Every `_standalone.py` file must be self-contained and independently executable without relying on the original project's directory structure, working directory, or execution environment.
+4. The standalone script must:
+   - Include all required imports, configurations, initialization, and processing logic.
+   - Handle file paths dynamically or allow the user to specify input/output paths.
+   - Avoid dependencies on project-specific modules unless those dependencies are separately packaged or made available.
+   - Check required Python libraries and provide meaningful error messages if dependencies are missing.
+   - Be capable of being copied to another folder or computer and executed independently, subject to the availability of its required dependencies and input files.
+5. Provide a Windows CMD execution example:
 
-1. The `.py` file must be capable of running directly through Windows Command Prompt (CMD), without depending on the project's working directory or execution context.
-2. All required imports, configurations, file paths, and initialization logic must be included or handled within the script.
-3. Use absolute paths, paths derived dynamically from the script's own location, or user-provided paths wherever appropriate. Avoid hard-coded dependencies on the original project directory.
-4. Ensure that all required dependencies are clearly identified and that the script provides meaningful error messages if any dependency or input file is missing.
-5. The script must be portable: it should be possible to copy the `.py` file to another folder or computer and execute it independently, subject only to the availability of its required dependencies and input files.
-6. Provide a clear CMD execution example:
+   `python billing_analysis_standalone.py`
 
-   `python filename.py`
+6. Whenever a standalone version is requested or generated, retain the original project file and create a separate `_standalone.py` version rather than overwriting the original file.
 
-7. Do not rely on relative imports, project-specific modules, or other files within the original project unless those dependencies are explicitly packaged or otherwise made available.
+**Objective:** Ensure that all independently executable Python scripts are consistently named, easily recognizable, portable, and runnable directly through Windows CMD.
+
+This naming convention will make it clear which files are intended for standalone execution and which belong to the main project.
 
 ### 14. DuckDB for Analytical Workloads
 For projects involving large datasets, CSV files, Excel files, Parquet files, billing data, or other structured data, **prefer DuckDB as the analytical database and SQL query engine** wherever appropriate.

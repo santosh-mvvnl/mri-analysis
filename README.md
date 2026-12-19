@@ -48,28 +48,29 @@ Or:
 python -m streamlit run dashboard.py
 ```
 
-### 2. Standalone CLI Usage (`mri_analysis.py` — Zero Dependent Files Needed)
+### 2. Standalone CLI Usage (`mri_analysis_standalone.py` — Zero Dependent Files Needed)
 ```powershell
 # Extract raw master folder -> Parquet + export DISCOM summary (.xlsx & .csv)
-python mri_analysis.py --input-dir "D:\Master Data\112026" --level discom --export-summary
+python mri_analysis_standalone.py --input-dir "D:\Master Data\112026" --level discom --export-summary
 
 # Query cached Parquet with multiple filters and export exact matching consumer list
-python mri_analysis.py --parquet "data_cache\112026_mri_dataset.parquet" `
+python mri_analysis_standalone.py --parquet "data_cache\112026_mri_dataset.parquet" `
   --filter DISCOM=PVVNL --filter BILL_CYC_CD=MRI,HV --filter CA_RULE_VALID=YES `
   --cohort billed --level division --subtotals --export-summary --export-list --format csv
 
 # Fast bootstrap Parquet from an existing consolidated dossier CSV.GZ
-python mri_analysis.py --bootstrap-csv "output\consumer_dossiers\ALL_UP_matching.csv.gz" `
+python mri_analysis_standalone.py --bootstrap-csv "output\consumer_dossiers\ALL_UP_matching.csv.gz" `
   --month 11 --year 2026 --level discom --export-summary
 
 # Interactive folder picker (if no source flags provided)
-python mri_analysis.py
+python mri_analysis_standalone.py
 ```
 
 ---
 
 ## 📁 Project Structure
-- `mri_analysis.py` — Standalone DuckDB extraction, transformation, summary, export engine & CLI
+- `mri_analysis.py` — Standard project DuckDB extraction, transformation, summary & export module (imported by `dashboard.py`)
+- `mri_analysis_standalone.py` — Self-contained standalone CMD executable (Rule #13 `_standalone` convention, built-in dependency check, portable anywhere)
 - `dashboard.py` — Interactive Streamlit executive dashboard powered by `mri_analysis.py`
 - `mri_discom_analyzer.py` — Legacy multiprocessing CSV analyzer (kept for backward compatibility)
 - `requirements.txt` — Python package dependencies
