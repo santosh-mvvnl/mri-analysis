@@ -1,123 +1,356 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+r"""
+UPPCL Master Billing MRI Analysis Dashboard (DuckDB Powered)
+Matches & extends the executive UI of Open Access with:
+- Standalone DuckDB/Parquet engine (mri_analysis.py) — zero full-dataset RAM loads
+- 24 Omnidirectional Excel AutoFilter dropdowns (Rule #7 & #12)
+- 8 Executive KPI cards with clickable 1:1 streaming download links & drilldown cohorts
+- Subtotaled Administrative Hierarchy Summary table where EVERY value is a clickable
+  DuckDB streaming download hyperlink with strict 1:1 consumer count parity (Rule #6)
+- 5 Interactive visualization & breakdown tabs
+- Paginated consumer-level drilldown table with search, column presets, and CSV/CSV.GZ/XLSX export
+"""
+
 import os
 import re
 import sys
-import io
-import csv
-import gzip
 import json
-import base64
+import math
 import html
+import time
 import hashlib
 import threading
-import textwrap
 import subprocess
 from collections import OrderedDict
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
-import streamlit as st
+
+import numpy as np
 import pandas as pd
 import plotly.express as px
-import numpy as np
+import plotly.graph_objects as go
+import streamlit as st
 
+from mri_analysis import (
+    COLUMN_PRESETS,
+    DEFAULT_CACHE_DIR,
+    DEFAULT_MAPPING_FILE,
+    DEFAULT_RATE_PER_KW,
+    EXCEL_MAX_ROWS,
+    FILTER_COL_NAMES,
+    FILTER_DIMENSIONS,
+    MONTH_NAMES,
+    PLAIN_CSV_MAX_ROWS,
+    build_parquet_from_dossier_csv,
+    build_parquet_from_master_dir,
+    format_currency_dual,
+    format_in,
+    generate_excel_export,
+    get_parquet_columns,
+    list_cached_parquets,
+    parse_folder_period,
+    query_admin_hierarchy_summary,
+    query_chart_series,
+    query_consumer_page,
+    query_dimension_breakdown,
+    query_kpi_summary,
+    query_omnidirectional_options,
+    query_unfiltered_domains,
+    stream_export_csv,
+)
+
+# ----------------- PATHS -----------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BOOTSTRAP_DOSSIER = os.path.join(BASE_DIR, "output", "consumer_dossiers", "ALL_UP_matching.csv.gz")
+
+# ----------------- PAGE CONFIGURATION -----------------
+st.set_page_config(
+    page_title="UPPCL Master Billing MRI Analysis (DuckDB)",
+    page_icon="⚡",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# ----------------- EXECUTIVE DARK-NAVY STYLING -----------------
 def render_html(raw_html: str):
     """Cleanly renders raw HTML without markdown code-block interception."""
     cleaned = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
     st.html(cleaned)
 
-def make_cell_link(display_text, file_url, download_filename="", is_numeric=False, is_gt=False, custom_style=""):
-    """Wraps any table value into a clickable dynamic download hyperlink."""
-    if is_gt:
-        cls = "table-link-gt"
-    elif is_numeric:
-        cls = "table-link-num"
-    else:
-        cls = "table-link-text"
-    style_attr = f' style="{custom_style}"' if custom_style else ""
-    dl_attr = f' download="{html.escape(download_filename)}"' if (download_filename and not str(file_url).startswith("http")) else ""
-    return f'<a class="{cls}" href="{file_url}"{dl_attr}{style_attr}>{display_text}</a>'
+render_html("""
+<style>
+    .main .block-container, .block-container {
+        padding-top: 1.1rem !important;
+        padding-bottom: 2.5rem !important;
+        max-width: 98.5% !important;
+    }
 
-# ----------------- DYNAMIC STREAMING DOWNLOAD SERVER (STRICT 1:1 PARITY, RULE #6) -----------------
-DOSSIER_FILTER_COL_MAP = {
-    "discom": ("DISCOM_MAPPED", False),
-    "zone": ("ZONE_NAME", False),
-    "circle": ("CIRCLE_NAME", False),
-    "division_code": ("DIV_CODE_MAPPED", False),
-    "division_name": ("DIVISION_NAME", False),
-    "load_category": ("LOAD_RANGE", False),
-    "supply_type": ("SUPPLY_TYPE", True),
-    "con_status": ("CON_STATUS", True),
-    "bill_cyc_cd": ("BILL_CYC_CD_NORM", True),
-    "inf_bill": ("INF_BILL_NORM", True),
-    "ca_rule_valid": ("CA_RULE_VALID", False),
-    "smart_meter_flag": ("SMART_METER_FLAG", False),
-    "billed_flag": ("BILLED_FLAG", False),
-    "oa_config_flag": ("OA_CONFIG_FLAG", False),
-}
+    /* Executive Header Banner */
+    .header-banner {
+        background: linear-gradient(90deg, #0F172A 0%, #1E293B 100%);
+        padding: 14px 22px;
+        border-radius: 10px;
+        border: 1px solid #334155;
+        margin-bottom: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+    .header-title {
+        font-size: 1.4rem;
+        font-weight: 800;
+        color: #F8FAFC;
+        margin: 0;
+        letter-spacing: -0.01em;
+    }
+    .header-sub {
+        font-size: 0.80rem;
+        color: #94A3B8;
+        margin-top: 3px;
+        margin-bottom: 0;
+    }
+    .header-badge {
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid #38BDF8;
+        color: #38BDF8;
+        font-size: 0.78rem;
+        font-weight: 700;
+        padding: 5px 12px;
+        border-radius: 9999px;
+        white-space: nowrap;
+    }
 
-PLAIN_CSV_MAX_ROWS = 200_000
-MAX_DOWNLOAD_TOKENS = 4000
+    /* Filter Band Headers */
+    .filter-band-header {
+        font-size: 0.76rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #0284C7;
+        margin-top: 8px;
+        margin-bottom: 4px;
+    }
+
+    /* KPI Cards (High-Contrast Dark Slate) */
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 12px;
+        margin-bottom: 8px;
+    }
+    @media (max-width: 1100px) {
+        .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .kpi-item {
+        background: linear-gradient(180deg, #0F172A 0%, #162032 100%);
+        border: 1px solid #334155;
+        border-radius: 10px;
+        padding: 13px 16px;
+        transition: all 0.18s ease;
+    }
+    .kpi-item:hover {
+        border-color: #38BDF8;
+        box-shadow: 0 4px 14px rgba(56, 189, 248, 0.16);
+    }
+    .kpi-item.active-drill {
+        border-color: #38BDF8;
+        box-shadow: 0 0 0 2px #38BDF8;
+    }
+    .kpi-header-label {
+        font-size: 0.71rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        color: #94A3B8;
+        letter-spacing: 0.04em;
+        margin-bottom: 4px;
+    }
+    .kpi-primary-val {
+        font-size: 1.48rem;
+        font-weight: 800;
+        color: #38BDF8;
+        line-height: 1.18;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+    .kpi-primary-val a {
+        color: inherit !important;
+        text-decoration: underline !important;
+        text-underline-offset: 3px;
+        cursor: pointer;
+    }
+    .kpi-primary-val a:hover {
+        color: #7DD3FC !important;
+    }
+    .kpi-secondary-info {
+        font-size: 0.75rem;
+        color: #CBD5E1;
+        margin-top: 4px;
+        white-space: nowrap;
+    }
+    .kpi-secondary-info a {
+        color: #38BDF8 !important;
+        text-decoration: underline !important;
+    }
+
+    /* Sticky Interactive Hyperlinked Summary Tables */
+    .table-container {
+        width: 100%;
+        max-height: 540px;
+        overflow-x: auto;
+        overflow-y: auto;
+        border: 1px solid #334155;
+        border-radius: 10px;
+        box-shadow: 0 4px 10px rgba(0, 0, 0, 0.12);
+        background: #FFFFFF;
+        margin-top: 6px;
+        margin-bottom: 12px;
+    }
+    .custom-table {
+        width: 100%;
+        border-collapse: separate;
+        border-spacing: 0;
+        font-size: 12.8px;
+        color: #1E293B;
+        white-space: nowrap !important;
+    }
+    .custom-table thead th {
+        position: sticky;
+        top: 0;
+        background-color: #0F172A !important;
+        color: #F8FAFC !important;
+        font-weight: 700;
+        text-align: left;
+        padding: 10px 12px;
+        border-bottom: 2px solid #38BDF8;
+        z-index: 10;
+        letter-spacing: 0.25px;
+    }
+    .custom-table thead th.num {
+        text-align: right;
+    }
+    .custom-table tbody tr:nth-child(even) {
+        background-color: #F8FAFC;
+    }
+    .custom-table tbody tr:hover {
+        background-color: #E0F2FE !important;
+    }
+    .custom-table td {
+        padding: 8px 12px;
+        border-bottom: 1px solid #E2E8F0;
+        vertical-align: middle;
+    }
+    .custom-table td.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        font-weight: 500;
+    }
+    .custom-table tr.subtotal-row {
+        background-color: #E2E8F0 !important;
+        font-weight: 700 !important;
+        color: #0F172A !important;
+    }
+    .custom-table tr.subtotal-row td {
+        border-top: 1px solid #94A3B8;
+        border-bottom: 1px solid #94A3B8;
+        padding: 9px 12px;
+    }
+    .custom-table tr.grand-total-row {
+        position: sticky;
+        bottom: 0;
+        background-color: #BAE6FD !important;
+        font-weight: 800 !important;
+        color: #0369A1 !important;
+        z-index: 9;
+    }
+    .custom-table tr.grand-total-row td {
+        border-top: 2px solid #0284C7 !important;
+        border-bottom: 2px solid #0284C7 !important;
+        padding: 11px 12px;
+        font-size: 13.4px;
+    }
+    .table-link-text {
+        color: #0284C7 !important;
+        font-weight: 600;
+        text-decoration: underline !important;
+        text-underline-offset: 2px;
+    }
+    .table-link-num {
+        color: #0F172A !important;
+        font-weight: 600;
+        text-decoration: underline !important;
+        text-underline-offset: 2px;
+        font-variant-numeric: tabular-nums;
+    }
+    .table-link-sub {
+        color: #0F172A !important;
+        font-weight: 700;
+        text-decoration: underline !important;
+        text-underline-offset: 2px;
+        font-variant-numeric: tabular-nums;
+    }
+    .table-link-gt {
+        color: #0369A1 !important;
+        font-weight: 800;
+        text-decoration: underline !important;
+        text-underline-offset: 2px;
+        font-variant-numeric: tabular-nums;
+    }
+    .table-link-text:hover, .table-link-num:hover, .table-link-sub:hover, .table-link-gt:hover {
+        color: #0369A1 !important;
+        background: rgba(56, 189, 248, 0.14);
+        border-radius: 3px;
+    }
+    .action-btn {
+        display: inline-block;
+        background: #0284C7;
+        color: #FFFFFF !important;
+        font-weight: 600;
+        font-size: 11.5px;
+        padding: 5px 11px;
+        border-radius: 6px;
+        text-decoration: none !important;
+        white-space: nowrap;
+    }
+    .action-btn:hover { background: #0369A1; }
+    .action-btn-gt { background: #059669; }
+    .action-btn-gt:hover { background: #047857; }
+    .dl-pill-link {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        background: linear-gradient(90deg, #0284C7 0%, #0369A1 100%);
+        color: #FFFFFF !important;
+        font-weight: 700;
+        font-size: 0.86rem;
+        padding: 9px 14px;
+        border-radius: 8px;
+        text-decoration: none !important;
+        box-sizing: border-box;
+    }
+    .dl-pill-link:hover { filter: brightness(1.08); }
+</style>
+""")
+
+# ----------------- EMBEDDED DUCKDB STREAMING DOWNLOAD SERVER -----------------
+MAX_TOKENS = 6000
 
 
-def _sanitize_download_name(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_.")
-    return cleaned or "filtered_consumers"
-
-
-def _resolve_dossier_sources(dossiers_dir: str, filters: dict, metric: str):
-    """Pick the narrowest pre-generated dossier archive(s) matching the active filter scope."""
-    for vals in filters.values():
-        if vals is not None and len(vals) == 0:
-            return []
-
-    variant = metric if metric in ("matching", "paying", "ca", "outstanding") else "matching"
-
-    def _existing(stem):
-        p = os.path.join(dossiers_dir, f"{stem}_{variant}.csv.gz")
-        if os.path.exists(p):
-            return p
-        p_fb = os.path.join(dossiers_dir, f"{stem}_matching.csv.gz")
-        return p_fb if os.path.exists(p_fb) else None
-
-    div_codes = filters.get("division_code")
-    if div_codes and len(div_codes) <= 40:
-        paths = [_existing(dc) for dc in div_codes]
-        if all(p is not None for p in paths):
-            return paths
-
-    discoms = filters.get("discom")
-    if discoms and len(discoms) == 1:
-        p = _existing(discoms[0])
-        if p:
-            return [p]
-
-    load_cats = filters.get("load_category")
-    if load_cats and len(load_cats) == 1:
-        p = _existing(load_range_slug(load_cats[0]))
-        if p:
-            return [p]
-
-    p_all = _existing("ALL_UP")
-    return [p_all] if p_all else []
-
-
-def _norm_dossier_val(raw: str, upper_norm: bool) -> str:
-    s = raw.strip()
-    if upper_norm:
-        s = s.upper()
-    return s if s else "-"
+def _sanitize_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_.") or "mri_export"
 
 
 @st.cache_resource
-def get_export_server_state(dossiers_dir: str):
-    """
-    Starts a single daemon ThreadingHTTPServer bound to 127.0.0.1 (OS-assigned free port)
-    serving O(1)-memory streaming downloads filtered strictly across all active dimensions.
-    """
-    token_store = OrderedDict()
-    store_lock = threading.Lock()
+def get_duckdb_export_server():
+    """Starts one daemon ThreadingHTTPServer bound to 127.0.0.1 for O(1)-RAM DuckDB streaming exports."""
+    token_store: OrderedDict = OrderedDict()
+    lock = threading.Lock()
 
-    class ExportHandler(BaseHTTPRequestHandler):
+    class DuckExportHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
 
@@ -136,1948 +369,1048 @@ def get_export_server_state(dossiers_dir: str):
                 self.send_error(404, "Not Found")
                 return
 
-            qs = parse_qs(parsed.query)
-            token = (qs.get("t") or [""])[0]
-            with store_lock:
+            token = (parse_qs(parsed.query).get("t") or [""])[0]
+            with lock:
                 spec = token_store.get(token)
-
             if not spec:
                 self.send_error(404, "Download link expired. Please refresh the dashboard.")
                 return
 
-            filters = spec["filters"]
-            metric = spec["metric"]
-            expected_count = spec["expected_count"]
             filename = spec["filename"]
-            use_gzip = filename.endswith(".gz")
-
-            sources = _resolve_dossier_sources(dossiers_dir, filters, metric)
-
-            # Precompute normalized filter sets for fast inner-loop lookup
-            active_sets = {}
-            for dim_key, vals in filters.items():
-                if dim_key not in DOSSIER_FILTER_COL_MAP:
-                    continue
-                _, upper_norm = DOSSIER_FILTER_COL_MAP[dim_key]
-                active_sets[dim_key] = {_norm_dossier_val(str(v), upper_norm) for v in vals}
-
-            content_type = "application/gzip" if use_gzip else "text/csv; charset=utf-8"
+            use_gz = filename.endswith(".gz")
             self.send_response(200)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", "application/gzip" if use_gz else "text/csv; charset=utf-8")
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
-            written_rows = 0
-            header_written = False
-            gz_stream = gzip.GzipFile(fileobj=self.wfile, mode="wb", compresslevel=4) if use_gzip else None
-            sink = gz_stream if use_gzip else self.wfile
-
             try:
-                buf = io.StringIO()
-                writer = csv.writer(buf, lineterminator="\n")
-
-                def _flush_buf():
-                    data = buf.getvalue()
-                    if data:
-                        sink.write(data.encode("utf-8"))
-                        buf.seek(0)
-                        buf.truncate(0)
-
-                if not sources:
-                    fallback_hdr_path = os.path.join(dossiers_dir, "ALL_UP_matching.csv.gz")
-                    if os.path.exists(fallback_hdr_path):
-                        with gzip.open(fallback_hdr_path, "rt", encoding="utf-8", errors="ignore") as f_hdr:
-                            hdr_line = f_hdr.readline()
-                            if hdr_line:
-                                sink.write(hdr_line.encode("utf-8"))
-                                header_written = True
-                else:
-                    for src_path in sources:
-                        with gzip.open(src_path, "rt", encoding="utf-8", errors="ignore") as f_in:
-                            reader = csv.reader(f_in)
-                            header = next(reader, None)
-                            if not header:
-                                continue
-
-                            if not header_written:
-                                writer.writerow(header)
-                                header_written = True
-
-                            col_map = {col.strip().strip('"').upper(): idx for idx, col in enumerate(header)}
-                            pred_checks = []
-                            impossible = False
-                            for dim_key, allowed in active_sets.items():
-                                col_name, upper_norm = DOSSIER_FILTER_COL_MAP[dim_key]
-                                col_idx = col_map.get(col_name.upper(), -1)
-                                if col_idx == -1:
-                                    continue
-                                if not allowed:
-                                    impossible = True
-                                    break
-                                pred_checks.append((col_idx, upper_norm, allowed))
-                            if impossible:
-                                continue
-
-                            paid_idx = col_map.get("PAID_FLAG", -1)
-                            pay_amt_idx = col_map.get("TOTAL_PAY_AMT", -1)
-                            ca_idx = col_map.get("CURRENT_ASSESSMENT", -1)
-                            out_idx = col_map.get("TOTAL_OUTSTANDING", -1)
-
-                            batch_cnt = 0
-                            for row in reader:
-                                row_len = len(row)
-                                matched = True
-                                for col_idx, upper_norm, allowed in pred_checks:
-                                    raw = row[col_idx] if col_idx < row_len else ""
-                                    if _norm_dossier_val(raw, upper_norm) not in allowed:
-                                        matched = False
-                                        break
-                                if not matched:
-                                    continue
-
-                                if metric == "paying":
-                                    if paid_idx != -1 and paid_idx < row_len:
-                                        if row[paid_idx].strip() != "Paid":
-                                            continue
-                                    elif pay_amt_idx != -1 and pay_amt_idx < row_len:
-                                        try:
-                                            if float(row[pay_amt_idx].strip()) <= 0.0:
-                                                continue
-                                        except (ValueError, TypeError):
-                                            continue
-                                    else:
-                                        continue
-                                elif metric == "ca":
-                                    if ca_idx == -1 or ca_idx >= row_len:
-                                        continue
-                                    ca_s = row[ca_idx].strip()
-                                    if not ca_s:
-                                        continue
-                                    try:
-                                        float(ca_s)
-                                    except (ValueError, TypeError):
-                                        continue
-                                elif metric == "outstanding":
-                                    if out_idx == -1 or out_idx >= row_len:
-                                        continue
-                                    out_s = row[out_idx].strip()
-                                    if not out_s:
-                                        continue
-                                    try:
-                                        if float(out_s) <= 0.0:
-                                            continue
-                                    except (ValueError, TypeError):
-                                        continue
-
-                                writer.writerow(row)
-                                written_rows += 1
-                                batch_cnt += 1
-                                if batch_cnt >= 2000:
-                                    _flush_buf()
-                                    batch_cnt = 0
-
-                            _flush_buf()
-
-                _flush_buf()
-                if gz_stream is not None:
-                    gz_stream.close()
-
-                if expected_count is not None and metric in ("matching", "paying", "ca"):
-                    if written_rows != expected_count:
-                        print(
-                            f"[DOWNLOAD PARITY MISMATCH] file={filename} metric={metric} "
-                            f"expected={expected_count} written={written_rows} filters={list(filters.keys())}",
-                            file=sys.stderr,
-                        )
-                    else:
-                        print(
-                            f"[DOWNLOAD PARITY OK] file={filename} metric={metric} rows={written_rows}",
-                            file=sys.stderr,
-                        )
+                stream_export_csv(
+                    parquet_path=spec["parquet_path"],
+                    out_sink=self.wfile,
+                    filters=spec["filters"],
+                    cohort=spec["cohort"],
+                    search_term=spec.get("search_term", ""),
+                    columns=spec.get("columns"),
+                    use_gzip=use_gz,
+                    expected_count=spec.get("expected_count"),
+                    label=filename,
+                )
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception as e:
-                print(f"[DOWNLOAD ERROR] file={filename}: {e}", file=sys.stderr)
-            finally:
-                if gz_stream is not None and not gz_stream.closed:
-                    try:
-                        gz_stream.close()
-                    except Exception:
-                        pass
+                print(f"[EXPORT SERVER ERROR] {filename}: {e}", file=sys.stderr)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), ExportHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DuckExportHandler)
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True, name="mri_export_server")
-    thread.start()
-    return {"port": port, "tokens": token_store, "lock": store_lock}
+    threading.Thread(target=server.serve_forever, daemon=True, name="mri_duckdb_export").start()
+    return {"port": port, "tokens": token_store, "lock": lock}
 
 
-def register_download_url(export_state, filters: dict, metric: str, expected_count, filename_stem: str, overrides: dict = None) -> tuple:
-    """Registers a deterministic token for exact active filter state + row override + metric."""
-    merged = {}
-    for k, v in filters.items():
-        merged[k] = sorted({str(x) for x in v})
+def make_download_url(
+    export_state: Dict[str, Any],
+    parquet_path: str,
+    filters: Dict[str, List[str]],
+    cohort: str,
+    expected_count: Optional[int],
+    stem: str,
+    overrides: Optional[Dict[str, List[str]]] = None,
+    search_term: str = "",
+    columns: Optional[List[str]] = None,
+    force_gz: Optional[bool] = None,
+) -> Tuple[str, str]:
+    merged = {k: sorted({str(x) for x in v}) for k, v in (filters or {}).items()}
     if overrides:
         for k, v in overrides.items():
             merged[k] = sorted({str(x) for x in v})
+    if overrides and "DIV_CODE" in overrides:
+        for drop_k in ("DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIVISION_NAME"):
+            merged.pop(drop_k, None)
 
-    # If a specific division_code is selected, drop redundant division_name filter so name collisions never hide rows
-    if "division_code" in (overrides or {}):
-        merged.pop("division_name", None)
-        merged.pop("discom", None)
-        merged.pop("zone", None)
-        merged.pop("circle", None)
-
-    use_gzip = (expected_count is not None and expected_count > PLAIN_CSV_MAX_ROWS)
-    ext = "csv.gz" if use_gzip else "csv"
-    cnt_part = f"_{int(expected_count)}_consumers" if (expected_count is not None and metric in ("matching", "paying", "ca")) else ""
-    filename = f"{_sanitize_download_name(filename_stem)}_{metric}{cnt_part}.{ext}"
+    if force_gz is not None:
+        use_gz = force_gz
+    else:
+        use_gz = (expected_count is not None and expected_count > PLAIN_CSV_MAX_ROWS)
+    ext = "csv.gz" if use_gz else "csv"
+    cnt_sfx = f"_{int(expected_count)}_rows" if expected_count is not None else ""
+    filename = f"{_sanitize_name(stem)}_{cohort}{cnt_sfx}.{ext}"
 
     canonical = json.dumps(
-        {"f": merged, "m": metric, "e": int(expected_count) if expected_count is not None else None, "n": filename},
+        {
+            "p": os.path.abspath(parquet_path),
+            "f": merged,
+            "c": cohort,
+            "s": search_term,
+            "cols": columns,
+            "e": int(expected_count) if expected_count is not None else None,
+            "n": filename,
+        },
         sort_keys=True,
         separators=(",", ":"),
     )
     token = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
-
     with export_state["lock"]:
-        tokens = export_state["tokens"]
-        if token in tokens:
-            tokens.move_to_end(token)
+        store = export_state["tokens"]
+        if token in store:
+            store.move_to_end(token)
         else:
-            tokens[token] = {
+            store[token] = {
+                "parquet_path": os.path.abspath(parquet_path),
                 "filters": merged,
-                "metric": metric,
+                "cohort": cohort,
+                "search_term": search_term,
+                "columns": columns,
                 "expected_count": int(expected_count) if expected_count is not None else None,
                 "filename": filename,
             }
-            while len(tokens) > MAX_DOWNLOAD_TOKENS:
-                tokens.popitem(last=False)
+            while len(store) > MAX_TOKENS:
+                store.popitem(last=False)
+    return f"http://127.0.0.1:{export_state['port']}/download?t={token}", filename
 
-    url = f"http://127.0.0.1:{export_state['port']}/download?t={token}"
-    return url, filename
 
-def format_in(val, decimals=0, prefix=""):
-    """
-    Formats integers and floats using the Indian numbering system:
-    1,000, 10,000, 1,00,000, 10,00,000, 1,00,00,000.
-    Preserves numerical precision and handles nulls, negatives, and currency.
-    """
-    if val is None or pd.isna(val):
-        return "-"
+def cell_link(text: str, url: str, row_type: str = "detail", is_numeric: bool = False, style: str = "", title: str = "") -> str:
+    if row_type == "grand_total":
+        cls = "table-link-gt"
+    elif row_type == "subtotal":
+        cls = "table-link-sub"
+    elif is_numeric:
+        cls = "table-link-num"
+    else:
+        cls = "table-link-text"
+    s_attr = f' style="{style}"' if style else ""
+    t_attr = f' title="{html.escape(title)}"' if title else ""
+    return f'<a class="{cls}" href="{url}"{s_attr}{t_attr}>{text}</a>'
+
+
+# ----------------- NATIVE FOLDER PICKER (SUBPROCESS SAFE) -----------------
+def browse_for_folder(initial_dir: str = "") -> str:
+    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else BASE_DIR
+    script = (
+        "import os, sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); r.update(); "
+        "d = filedialog.askdirectory(title='Select Master Data Folder', initialdir=sys.argv[1]); "
+        "r.destroy(); print(os.path.normpath(d) if d else '')"
+    )
     try:
-        num = float(val)
-    except (ValueError, TypeError):
-        return str(val)
-    is_neg = num < 0
-    num = abs(num)
-    if decimals > 0:
-        dec_fmt = f"{num:.{decimals}f}"
-        integer_part, decimal_part = dec_fmt.split(".")
-        dec_suffix = "." + decimal_part
-    else:
-        integer_part = str(int(round(num)))
-        dec_suffix = ""
-    if len(integer_part) <= 3:
-        res = integer_part
-    else:
-        last3 = integer_part[-3:]
-        remaining = integer_part[:-3]
-        groups = []
-        while len(remaining) > 2:
-            groups.insert(0, remaining[-2:])
-            remaining = remaining[:-2]
-        if remaining:
-            groups.insert(0, remaining)
-        res = ",".join(groups) + "," + last3
-    sign = "-" if is_neg else ""
-    return f"{sign}{prefix}{res}{dec_suffix}"
+        res = subprocess.run([sys.executable, "-c", script, start_dir], capture_output=True, text=True, timeout=120)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
 
-# ----------------- PAGE CONFIGURATION -----------------
-st.set_page_config(
-    page_title="UPPCL Master Billing Analysis",
-    page_icon="⚡",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
 
-# ----------------- CUSTOM CSS FOR 100% VISIBILITY & READABILITY -----------------
-render_html("""
-<style>
-    /* Global Typography & Spacing */
-    body, .stApp {
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-        color: #0f172a;
-    }
-    .block-container {
-        padding-top: 2rem !important;
-        padding-bottom: 3rem !important;
-        max-width: 98% !important;
-    }
+# ----------------- CACHED DUCKDB READERS -----------------
+@st.cache_data(show_spinner=False)
+def cached_domains(parquet_path: str, mtime: float) -> Dict[str, List[str]]:
+    return query_unfiltered_domains(parquet_path)
 
-    /* KPI Metric Cards (Spacious, High-Contrast, Zero-Truncation) */
-    .kpi-card {
-        background-color: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-radius: 8px;
-        padding: 16px 20px;
-        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
-        margin-bottom: 12px;
-        min-height: 110px;
-        display: flex;
-        flex-direction: column;
-        justify-content: center;
-    }
-    .kpi-title {
-        font-size: 13px;
-        font-weight: 600;
-        color: #475569;
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-        margin-bottom: 4px;
-    }
-    .kpi-value {
-        font-size: 26px;
-        font-weight: 800;
-        color: #0f2b48;
-        line-height: 1.2;
-        font-variant-numeric: tabular-nums;
-        white-space: nowrap;
-    }
-    .kpi-subtext {
-        font-size: 12px;
-        color: #64748b;
-        font-weight: 500;
-        margin-top: 4px;
-        white-space: nowrap;
-    }
 
-    /* Table Container with Native Smooth Scrolling */
-    .table-container {
-        width: 100%;
-        max-height: 620px;
-        overflow-x: auto;
-        overflow-y: auto;
-        border: 1px solid #cbd5e1;
-        border-radius: 8px;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.06);
-        background: #ffffff;
-        margin-top: 10px;
-        margin-bottom: 25px;
-    }
+@st.cache_data(show_spinner=False)
+def cached_omnidirectional(parquet_path: str, mtime: float, filters_json: str, master_domains: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    return query_omnidirectional_options(parquet_path, json.loads(filters_json), master_domains)
 
-    /* Custom Summary Tables (Zero-Clipping, Strict Auto-Fit) */
-    .custom-table {
-        width: 100%;
-        border-collapse: separate;
-        border-spacing: 0;
-        font-size: 13.5px;
-        color: #1e293b;
-        white-space: nowrap !important;
-    }
 
-    /* Sticky Dark Navy Table Header */
-    .custom-table thead th {
-        position: sticky;
-        top: 0;
-        background-color: #0f172a !important;
-        color: #ffffff !important;
-        font-weight: 700;
-        text-align: left;
-        padding: 12px 14px;
-        border-bottom: 2px solid #334155;
-        z-index: 10;
-        letter-spacing: 0.3px;
-    }
-    .custom-table thead th.num {
-        text-align: right;
-    }
+@st.cache_data(show_spinner=False)
+def cached_kpi(parquet_path: str, mtime: float, filters_json: str) -> Dict[str, Any]:
+    return query_kpi_summary(parquet_path, json.loads(filters_json))
 
-    /* Table Body Rows */
-    .custom-table tbody tr {
-        transition: background-color 0.15s ease;
-    }
-    .custom-table tbody tr:nth-child(even) {
-        background-color: #f8fafc;
-    }
-    .custom-table tbody tr:hover {
-        background-color: #f1f5f9;
-    }
-    .custom-table td {
-        padding: 10px 14px;
-        border-bottom: 1px solid #e2e8f0;
-        vertical-align: middle;
-    }
-    .custom-table td.num {
-        text-align: right;
-        font-variant-numeric: tabular-nums;
-        font-weight: 500;
-    }
 
-    /* Sticky Bold Grand Total Row */
-    .custom-table tr.grand-total-row {
-        position: sticky;
-        bottom: 0;
-        background-color: #e0f2fe !important;
-        font-weight: 700 !important;
-        color: #0369a1 !important;
-        border-top: 2px solid #0284c7 !important;
-        border-bottom: 2px solid #0284c7 !important;
-        z-index: 9;
-    }
-    .custom-table tr.grand-total-row td {
-        padding: 13px 14px;
-        font-size: 14px;
-        border-bottom: none;
-    }
+@st.cache_data(show_spinner=False)
+def cached_admin_summary(parquet_path: str, mtime: float, filters_json: str, group_col: str, include_subtotals: bool) -> pd.DataFrame:
+    return query_admin_hierarchy_summary(parquet_path, json.loads(filters_json), group_col=group_col, include_subtotals=include_subtotals)
 
-    /* In-Cell Direct Hyperlinks Across All Values */
-    .table-link, .table-link-text {
-        color: #0284c7 !important;
-        font-weight: 600;
-        text-decoration: underline !important;
-        text-underline-offset: 3px;
-        cursor: pointer;
-    }
-    .table-link:hover, .table-link-text:hover {
-        color: #0369a1 !important;
-        text-decoration: underline !important;
-    }
-    .table-link-num {
-        color: #0f172a !important;
-        font-weight: 600;
-        text-decoration: underline !important;
-        text-underline-offset: 3px;
-        font-variant-numeric: tabular-nums;
-        cursor: pointer;
-    }
-    .table-link-num:hover {
-        color: #0284c7 !important;
-        text-decoration: underline !important;
-    }
-    .table-link-gt {
-        color: #0369a1 !important;
-        font-weight: 700;
-        text-decoration: underline !important;
-        text-underline-offset: 3px;
-        font-variant-numeric: tabular-nums;
-        cursor: pointer;
-    }
-    .table-link-gt:hover {
-        color: #0284c7 !important;
-        text-decoration: underline !important;
-    }
 
-    /* Download Action Buttons Inside Table */
-    .action-btn {
-        display: inline-block;
-        background-color: #0284c7;
-        color: #ffffff !important;
-        font-weight: 600;
-        font-size: 11.5px;
-        padding: 5px 11px;
-        border-radius: 4px;
-        text-decoration: none !important;
-        box-shadow: 0 1px 2px rgba(0,0,0,0.08);
-        transition: background-color 0.15s ease;
-        white-space: nowrap;
-    }
-    .action-btn:hover {
-        background-color: #0369a1;
-        color: #ffffff !important;
-    }
-    .action-btn-gt {
-        background-color: #059669;
-    }
-    .action-btn-gt:hover {
-        background-color: #047857;
-    }
+@st.cache_data(show_spinner=False)
+def cached_chart(parquet_path: str, mtime: float, filters_json: str, chart_type: str) -> pd.DataFrame:
+    return query_chart_series(parquet_path, json.loads(filters_json), chart_type)
 
-    /* Streamlit Download Button Customization */
-    .stDownloadButton button {
-        background-color: #0284c7 !important;
-        color: white !important;
-        font-weight: 600 !important;
-        border-radius: 6px !important;
-        padding: 8px 16px !important;
-    }
-</style>
+
+@st.cache_data(show_spinner=False)
+def cached_breakdown(parquet_path: str, mtime: float, filters_json: str, dim_col: str, limit: int = 30) -> pd.DataFrame:
+    return query_dimension_breakdown(parquet_path, json.loads(filters_json), dim_col, limit=limit)
+
+
+@st.cache_data(show_spinner=False)
+def cached_columns(parquet_path: str, mtime: float) -> List[str]:
+    return get_parquet_columns(parquet_path, include_internal=False)
+
+
+# ----------------- SESSION STATE -----------------
+if "folder_path" not in st.session_state:
+    st.session_state.folder_path = r"D:\Master Data\112026"
+if "active_parquet" not in st.session_state:
+    caches = list_cached_parquets(DEFAULT_CACHE_DIR)
+    st.session_state.active_parquet = caches[0]["parquet_path"] if caches else ""
+if "active_meta" not in st.session_state:
+    caches = list_cached_parquets(DEFAULT_CACHE_DIR)
+    st.session_state.active_meta = caches[0] if caches else {}
+if "drilldown_cohort" not in st.session_state:
+    st.session_state.drilldown_cohort = "all"
+if "user_choices" not in st.session_state:
+    st.session_state.user_choices = {}
+if "committed_bases" not in st.session_state:
+    st.session_state.committed_bases = {}
+if "last_searches" not in st.session_state:
+    st.session_state.last_searches = {}
+
+# ----------------- HEADER BANNER -----------------
+meta = st.session_state.active_meta or {}
+period_badge = meta.get("billing_month_label") or parse_folder_period(st.session_state.folder_path)["display"]
+
+render_html(f"""
+<div class="header-banner">
+    <div>
+        <div class="header-title">⚡ UPPCL Master Billing MRI Analysis Dashboard</div>
+        <div class="header-sub">DuckDB Vectorized Engine • Pure Authentic Portal Data • Criteria: OPR_FLG = 'Y', Converted LOAD ≥ 5 KW (All Billing Cycles)</div>
+    </div>
+    <div class="header-badge">📅 {html.escape(str(period_badge))}</div>
+</div>
 """)
 
-# ----------------- DIRECTORIES & FILE PATHS -----------------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.path.join(BASE_DIR, "output")
-DISCOM_CSV = os.path.join(OUTPUT_DIR, "discom_summary_092026.csv")
-DIV_CSV = os.path.join(OUTPUT_DIR, "division_summary_092026.csv")
-GRAN_CSV = os.path.join(OUTPUT_DIR, "mri_hv_granular_092026.csv")
-METADATA_JSON = os.path.join(OUTPUT_DIR, "run_metadata.json")
-DOSSIERS_DIR = os.path.join(OUTPUT_DIR, "consumer_dossiers")
-STATIC_DIR = os.path.join(BASE_DIR, "static")
-
-def get_file_mtime(path):
-    return os.path.getmtime(path) if os.path.exists(path) else 0
-
-
-def browse_for_master_folder(initial_dir: str = "") -> str:
-    """Open a native folder selection dialog in an isolated child process."""
-    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else (BASE_DIR or os.getcwd())
-    picker_script = (
-        "import os, sys, tkinter as tk; "
-        "from tkinter import filedialog; "
-        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); root.update(); "
-        "d = filedialog.askdirectory(title='Select Master Data Folder', initialdir=sys.argv[1]); "
-        "root.destroy(); "
-        "print(os.path.normpath(d) if d else '')"
+# ----------------- TOP CONTROL BAR -----------------
+p1, p2, p3, p4, p5 = st.columns([3.6, 1.1, 2.0, 1.4, 1.4])
+with p1:
+    folder_in = st.text_input(
+        "Master Data Folder Path",
+        value=st.session_state.folder_path,
+        placeholder=r"e.g. D:\Master Data\112026",
+        label_visibility="collapsed",
     )
-    try:
-        res = subprocess.run(
-            [sys.executable, "-c", picker_script, start_dir],
-            capture_output=True,
-            text=True,
-            timeout=120
-        )
-        if res.returncode == 0:
-            return res.stdout.strip()
-    except Exception:
-        pass
-    return ""
-
-
-def run_extraction_pipeline(master_dir: str):
-    """Execute mri_discom_analyzer.py against the user-selected master data folder."""
-    analyzer_path = os.path.join(BASE_DIR, "mri_discom_analyzer.py")
-    res = subprocess.run(
-        [
-            sys.executable,
-            analyzer_path,
-            "--input-dir", master_dir,
-            "--output-dir", OUTPUT_DIR
-        ],
-        cwd=BASE_DIR or os.getcwd(),
-        capture_output=True,
-        text=True
-    )
-    combined_log = "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
-    return res.returncode == 0, combined_log
-
-
-def render_master_data_selector(key_prefix: str, run_label: str, in_sidebar: bool = False):
-    """Render a reusable folder-chooser and pipeline-runner for master data."""
-    input_key = f"{key_prefix}_path_input"
-    synced_key = f"{key_prefix}_synced_master"
-
-    current_master = st.session_state.get("master_data_dir", "")
-    if st.session_state.get(synced_key) != current_master:
-        st.session_state[input_key] = current_master
-        st.session_state[synced_key] = current_master
-    elif input_key not in st.session_state:
-        st.session_state[input_key] = current_master
-        st.session_state[synced_key] = current_master
-
-    def _sync_manual_path():
-        raw_val = st.session_state.get(input_key, "").strip().strip('"').strip("'")
-        normalized = os.path.normpath(raw_val) if raw_val else ""
-        st.session_state["master_data_dir"] = normalized
-        st.session_state[synced_key] = normalized
-
-    if in_sidebar:
-        st.text_input(
-            "Master Data Folder Path",
-            key=input_key,
-            placeholder="Choose or paste folder path...",
-            on_change=_sync_manual_path
-        )
-        if st.button("📂 Browse Folder", key=f"{key_prefix}_browse_btn", use_container_width=True):
-            chosen = browse_for_master_folder(st.session_state.get("master_data_dir", ""))
-            if chosen:
-                st.session_state["master_data_dir"] = chosen
-                st.rerun()
-            else:
-                st.info("No folder selected (or dialog unavailable). You can enter the folder path above.")
-    else:
-        col_path, col_browse = st.columns([4, 1])
-        with col_path:
-            st.text_input(
-                "Master Data Folder Path",
-                key=input_key,
-                placeholder="Click 'Browse Folder' or paste the master data folder path...",
-                on_change=_sync_manual_path
-            )
-        with col_browse:
-            st.write("")
-            st.write("")
-            if st.button("📂 Browse Folder", key=f"{key_prefix}_browse_btn", use_container_width=True):
-                chosen = browse_for_master_folder(st.session_state.get("master_data_dir", ""))
-                if chosen:
-                    st.session_state["master_data_dir"] = chosen
-                    st.rerun()
-                else:
-                    st.info("No folder selected (or dialog unavailable). Please type or paste the folder path.")
-
-    selected_dir = st.session_state.get("master_data_dir", "").strip()
-    is_valid_dir = bool(selected_dir and os.path.isdir(selected_dir))
-
-    if selected_dir and not is_valid_dir:
-        st.error(f"Folder not found: `{selected_dir}`")
-    elif not selected_dir:
-        st.caption("Please choose the folder where master data (DISCOM subfolders with `.csv.gz` files) is located.")
-
-    if st.button(run_label, key=f"{key_prefix}_run_btn", disabled=not is_valid_dir, use_container_width=in_sidebar):
-        with st.spinner(f"Processing master billing files from `{selected_dir}`..."):
-            ok, log_output = run_extraction_pipeline(selected_dir)
-        if ok:
-            load_datasets.clear()
-            saved_dir = st.session_state.get("master_data_dir", selected_dir)
-            st.session_state.clear()
-            st.session_state["master_data_dir"] = saved_dir
-            st.success("Extraction completed successfully.")
+    if folder_in != st.session_state.folder_path:
+        st.session_state.folder_path = folder_in
+with p2:
+    if st.button("📂 Browse", use_container_width=True):
+        chosen = browse_for_folder(st.session_state.folder_path)
+        if chosen:
+            st.session_state.folder_path = chosen
             st.rerun()
+p_info = parse_folder_period(st.session_state.folder_path)
+with p3:
+    render_html(f"""
+    <div style="background:#0F172A;border:1px solid #334155;border-radius:8px;padding:7px 12px;height:38px;display:flex;align-items:center;justify-content:space-between;">
+        <span style="font-size:0.78rem;color:#94A3B8;">Detected Period:</span>
+        <span style="font-size:0.86rem;font-weight:700;color:#38BDF8;">{html.escape(p_info['display'])}</span>
+    </div>
+    """)
+with p4:
+    btn_load = st.button("🚀 Load / Extract", type="primary", use_container_width=True)
+with p5:
+    btn_refresh = st.button("🔄 Refresh Cache", use_container_width=True)
+
+with st.expander("🛠️ Data Source, Cached Parquet Switcher & Period / CA Ceiling Override", expanded=False):
+    sc1, sc2, sc3, sc4 = st.columns([3.0, 1.4, 1.1, 1.5])
+    cached_list = list_cached_parquets(DEFAULT_CACHE_DIR)
+    with sc1:
+        if cached_list:
+            cache_labels = {
+                c["parquet_path"]: f"{c.get('billing_month_label', os.path.basename(c['parquet_path']))} ({format_in(c.get('row_count', 0))} rows, {c.get('parquet_size_mb', 0)} MB)"
+                for c in cached_list
+            }
+            cur_idx = 0
+            paths = list(cache_labels.keys())
+            if st.session_state.active_parquet in paths:
+                cur_idx = paths.index(st.session_state.active_parquet)
+            chosen_p = st.selectbox("Switch Cached Parquet Dataset:", paths, index=cur_idx, format_func=lambda p: cache_labels[p])
+            if chosen_p != st.session_state.active_parquet:
+                st.session_state.active_parquet = chosen_p
+                st.session_state.active_meta = next(c for c in cached_list if c["parquet_path"] == chosen_p)
+                st.session_state.user_choices = {}
+                st.rerun()
         else:
-            st.error("Extraction failed. Check the output log below.")
-            if log_output:
-                st.code(log_output)
-
-
-GRAN_STRING_COLS = [
-    "discom", "zone", "circle", "division_code", "division_name", "district",
-    "supply_type", "load_category", "con_status", "bill_cyc_cd", "inf_bill",
-    "ca_rule_valid", "smart_meter_flag", "billed_flag", "oa_config_flag"
-]
-REQUIRED_GRAN_FILTER_COLS = [
-    "bill_cyc_cd", "inf_bill", "ca_rule_valid",
-    "smart_meter_flag", "billed_flag", "oa_config_flag"
-]
-
-def load_range_slug(label: str) -> str:
-    return str(label).strip().replace(" ", "_").replace("-", "_")
-
-@st.cache_data
-def load_datasets(discom_mtime, div_mtime, gran_mtime):
-    if not os.path.exists(DISCOM_CSV) or not os.path.exists(DIV_CSV) or not os.path.exists(GRAN_CSV):
-        return None, None, None
-    discom_df = pd.read_csv(DISCOM_CSV)
-    div_df = pd.read_csv(DIV_CSV)
-    gran_df = pd.read_csv(GRAN_CSV, dtype={c: str for c in GRAN_STRING_COLS}, keep_default_na=False)
-    for col in GRAN_STRING_COLS:
-        if col in gran_df.columns:
-            gran_df[col] = gran_df[col].astype(str).str.strip()
-            gran_df.loc[gran_df[col] == "", col] = "-"
-    return discom_df, div_df, gran_df
-
-
-_MONTH_ABBR = {
-    "JAN": ("January", "01"), "FEB": ("February", "02"), "MAR": ("March", "03"),
-    "APR": ("April", "04"), "MAY": ("May", "05"), "JUN": ("June", "06"),
-    "JUL": ("July", "07"), "AUG": ("August", "08"), "SEP": ("September", "09"),
-    "OCT": ("October", "10"), "NOV": ("November", "11"), "DEC": ("December", "12"),
-}
-
-
-def get_active_run_metadata(div_df):
-    """Load run metadata from run_metadata.json or infer authentically from division summary filenames."""
-    meta = {}
-    if os.path.exists(METADATA_JSON):
-        try:
-            with open(METADATA_JSON, "r", encoding="utf-8") as mf:
-                meta = json.load(mf) or {}
-        except Exception:
-            meta = {}
-
-    if not meta.get("billing_month_label") and div_df is not None and "file_name" in div_df.columns:
-        counts = {}
-        for fname in div_df["file_name"].dropna().astype(str):
-            m = re.search(r"_(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[_-]?(\d{4})", fname, re.IGNORECASE)
-            if m:
-                key = (m.group(1).upper(), m.group(2))
-                counts[key] = counts.get(key, 0) + 1
-        if counts:
-            (mon_abbr, year_str), _ = max(counts.items(), key=lambda kv: kv[1])
-            mon_full, mon_num = _MONTH_ABBR[mon_abbr]
-            meta["billing_month_label"] = f"{mon_full} {year_str}"
-            meta["billing_period_code"] = f"{mon_num}{year_str}"
-
-    if not meta.get("processed_at"):
-        discom_mt = get_file_mtime(DISCOM_CSV)
-        if discom_mt:
-            meta["processed_at"] = datetime.fromtimestamp(discom_mt).strftime("%Y-%m-%d %H:%M:%S")
-
-    return meta
-
-
-discom_df, div_df, gran_df = load_datasets(
-    get_file_mtime(DISCOM_CSV),
-    get_file_mtime(DIV_CSV),
-    get_file_mtime(GRAN_CSV)
-)
-run_meta = get_active_run_metadata(div_df)
-billing_month_label = run_meta.get("billing_month_label") or "Master Billing Dataset"
-billing_period_code = run_meta.get("billing_period_code") or ""
-billing_badge = f"{billing_month_label} ({billing_period_code})" if billing_period_code else billing_month_label
-
-if "master_data_dir" not in st.session_state and run_meta.get("master_data_dir"):
-    st.session_state["master_data_dir"] = run_meta["master_data_dir"]
-
-# ----------------- APP HEADER -----------------
-st.title("⚡ UPPCL Master Billing Analysis")
-st.caption(
-    f"Billing Month: **{billing_badge}** | "
-    "Criteria: `OPR_FLG == 'Y'`, `LOAD >= 5 kW` (CEIL converted: `KW×1.0`, `KVA×0.9`, `BHP×0.746`) | "
-    "Interactive Filters: Admin Hierarchy, Load Range, Supply Type, Connection Status, `BILL_CYC_CD`, `INF_BILL`, CA Rule (`YES`/`NO`), Smart Meter, Billed Flag, OA Config"
-)
-
-with st.sidebar:
-    st.markdown("### 📁 Master Data Source")
-    if div_df is not None:
-        loaded_info = f"**Loaded Month:** {billing_badge}"
-        if run_meta.get("processed_at"):
-            loaded_info += f"  \n**Updated:** `{run_meta['processed_at']}`"
-        if run_meta.get("master_data_dir"):
-            loaded_info += f"  \n**Source:** `{run_meta['master_data_dir']}`"
-        st.info(loaded_info)
-    render_master_data_selector("sidebar_master", "🚀 Process Selected Folder", in_sidebar=True)
-
-if discom_df is None or div_df is None or gran_df is None:
-    st.warning("⚠️ Processed summary datasets not found in `output/`. Please choose the Master Data folder and run the extraction pipeline.")
-    render_master_data_selector("missing_master", "🚀 Run Extraction Pipeline Now", in_sidebar=False)
-    st.stop()
-
-missing_gran_cols = [c for c in REQUIRED_GRAN_FILTER_COLS if c not in gran_df.columns]
-if missing_gran_cols:
-    st.warning(
-        "⚠️ The currently loaded `output/mri_hv_granular_092026.csv` was generated with an older schema "
-        f"and is missing the new filter columns: `{', '.join(missing_gran_cols)}`. "
-        "Please re-run the extraction pipeline below against your Master Data folder to populate all billing cycles and derived filter flags."
-    )
-    render_master_data_selector("schema_refresh_master", "🚀 Re-Run Extraction Pipeline Now", in_sidebar=False)
-    st.stop()
-
-# ----------------- HIERARCHICAL CHECKBOX FILTERING & PERSISTENT USER CHOICE STORAGE -----------------
-# Master dimension domains across UP
-discom_master = sorted(gran_df["discom"].dropna().unique().tolist())
-zone_master = sorted(gran_df["zone"].dropna().unique().tolist())
-circle_master = sorted(gran_df["circle"].dropna().unique().tolist())
-div_master = sorted(gran_df["division_name"].dropna().unique().tolist())
-
-LOAD_RANGE_ORDER = ["1-4 KW", "5-9 KW", "10-24 KW", "25-50 KW", "Above 50 KW", "Unknown/Invalid"]
-_present_loads = set(gran_df["load_category"].dropna().unique().tolist())
-load_cat_master = [r for r in LOAD_RANGE_ORDER if r in _present_loads] + sorted(_present_loads - set(LOAD_RANGE_ORDER))
-
-supply_type_master = sorted(gran_df["supply_type"].dropna().unique().tolist())
-status_master = sorted(gran_df["con_status"].dropna().unique().tolist())
-bill_cyc_master = sorted(gran_df["bill_cyc_cd"].dropna().unique().tolist())
-inf_bill_master = sorted(gran_df["inf_bill"].dropna().unique().tolist())
-ca_rule_master = [v for v in ["YES", "NO"] if v in set(gran_df["ca_rule_valid"].dropna().unique().tolist())] or sorted(gran_df["ca_rule_valid"].dropna().unique().tolist())
-smart_meter_master = [v for v in ["YES", "NO"] if v in set(gran_df["smart_meter_flag"].dropna().unique().tolist())] or sorted(gran_df["smart_meter_flag"].dropna().unique().tolist())
-billed_flag_master = [v for v in ["Billed", "Unbilled"] if v in set(gran_df["billed_flag"].dropna().unique().tolist())] or sorted(gran_df["billed_flag"].dropna().unique().tolist())
-oa_config_master = [v for v in ["YES", "NO"] if v in set(gran_df["oa_config_flag"].dropna().unique().tolist())] or sorted(gran_df["oa_config_flag"].dropna().unique().tolist())
-
-# Initialize persistent user choice memory for all options across UP (default: all True)
-def init_dim_choices(dim, all_options):
-    key = f"user_choices_{dim}"
-    if key not in st.session_state:
-        st.session_state[key] = {opt: True for opt in all_options}
-    else:
-        # Reconcile with active dataset: preserve choices, add new options as True, prune stale options
-        existing = st.session_state[key]
-        st.session_state[key] = {opt: existing.get(opt, True) for opt in all_options}
-    return st.session_state[key]
-
-choices_discom = init_dim_choices("discom", discom_master)
-choices_zone = init_dim_choices("zone", zone_master)
-choices_circle = init_dim_choices("circle", circle_master)
-choices_div = init_dim_choices("div", div_master)
-choices_load_cat = init_dim_choices("load_cat", load_cat_master)
-choices_supply_type = init_dim_choices("supply_type", supply_type_master)
-choices_status = init_dim_choices("con_status", status_master)
-choices_bill_cyc = init_dim_choices("bill_cyc_cd", bill_cyc_master)
-choices_inf_bill = init_dim_choices("inf_bill", inf_bill_master)
-choices_ca_rule = init_dim_choices("ca_rule_valid", ca_rule_master)
-choices_smart_meter = init_dim_choices("smart_meter_flag", smart_meter_master)
-choices_billed_flag = init_dim_choices("billed_flag", billed_flag_master)
-choices_oa_config = init_dim_choices("oa_config_flag", oa_config_master)
-
-def on_filter_checkbox_toggle(key_prefix, opt, is_searching, available_options, matching_options):
-    widget_key = f"{key_prefix}_chk_{opt}"
-    val = st.session_state.get(widget_key, False)
-    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
-    add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-    committed = st.session_state.get(f"committed_base_{key_prefix}", set())
-    
-    if is_searching:
-        selected_in_search = {
-            o for o in matching_options 
-            if (st.session_state.get(f"{key_prefix}_chk_{o}", False) if o != opt else val)
-        }
-        if not add_to_curr:
-            for o in available_options:
-                choice_dict[o] = (o in selected_in_search)
-        else:
-            for o in available_options:
-                choice_dict[o] = (o in committed or o in selected_in_search)
-        st.session_state[f"{key_prefix}_chk_all_results"] = (
-            len(selected_in_search) == len(matching_options) and len(matching_options) > 0
+            st.caption("No Parquet caches built yet.")
+    with sc2:
+        ov_month = st.selectbox(
+            "Master Month Override",
+            options=[""] + [f"{i:02d}" for i in range(1, 13)],
+            format_func=lambda m: "Auto" if not m else f"{m} - {MONTH_NAMES[m]}",
         )
+    with sc3:
+        ov_year = st.text_input("Year Override", value="", placeholder="Auto")
+    with sc4:
+        ca_rate = st.number_input("CA Ceiling (₹/kW/Mo)", min_value=100.0, value=float(DEFAULT_RATE_PER_KW), step=1000.0)
+
+    if os.path.exists(BOOTSTRAP_DOSSIER):
+        if st.button("⚡ Fast Bootstrap Parquet from Existing ALL_UP_matching.csv.gz", use_container_width=False):
+            pbar = st.progress(0.0)
+            msg = st.empty()
+            pq, m_out = build_parquet_from_dossier_csv(
+                BOOTSTRAP_DOSSIER,
+                cache_dir=DEFAULT_CACHE_DIR,
+                mapping_path=DEFAULT_MAPPING_FILE,
+                master_month=ov_month,
+                master_year=ov_year,
+                rate_per_kw=ca_rate,
+                force_refresh=True,
+                progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
+            )
+            pbar.empty()
+            msg.empty()
+            st.session_state.active_parquet = pq
+            st.session_state.active_meta = m_out
+            st.session_state.user_choices = {}
+            st.cache_data.clear()
+            st.success(f"Parquet built: {format_in(m_out['row_count'])} rows in {m_out['build_seconds']}s.")
+            st.rerun()
+
+if btn_load or btn_refresh:
+    src_dir = st.session_state.folder_path.strip().strip('"').strip("'")
+    if not os.path.isdir(src_dir):
+        st.error(f"Folder not found: `{src_dir}`")
     else:
-        choice_dict[opt] = val
+        pbar = st.progress(0.0)
+        msg = st.empty()
+        try:
+            pq, m_out = build_parquet_from_master_dir(
+                src_dir,
+                cache_dir=DEFAULT_CACHE_DIR,
+                mapping_path=DEFAULT_MAPPING_FILE,
+                master_month=ov_month,
+                master_year=ov_year,
+                rate_per_kw=ca_rate,
+                force_refresh=btn_refresh,
+                progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
+            )
+            st.session_state.active_parquet = pq
+            st.session_state.active_meta = m_out
+            st.session_state.user_choices = {}
+            st.cache_data.clear()
+            st.toast(f"Loaded {format_in(m_out['row_count'])} records in {m_out['build_seconds']}s!", icon="⚡")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Extraction failed: {e}")
+        finally:
+            pbar.empty()
+            msg.empty()
 
-def on_toggle_select_all(key_prefix, available_options):
-    new_val = st.session_state.get(f"{key_prefix}_chk_select_all", True)
-    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
-    for opt in available_options:
-        choice_dict[opt] = new_val
-        st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
+# Require active Parquet cache
+active_parquet = st.session_state.active_parquet
+if not active_parquet or not os.path.exists(active_parquet):
+    st.warning("⚠️ No DuckDB Parquet cache loaded yet. Click **'🚀 Load / Extract'** above or bootstrap from the existing `ALL_UP_matching.csv.gz` dossier below.")
+    if os.path.exists(BOOTSTRAP_DOSSIER):
+        if st.button("⚡ Build Parquet Cache Now from Existing November 2026 Dossier", type="primary"):
+            pbar = st.progress(0.0)
+            msg = st.empty()
+            pq, m_out = build_parquet_from_dossier_csv(
+                BOOTSTRAP_DOSSIER,
+                cache_dir=DEFAULT_CACHE_DIR,
+                mapping_path=DEFAULT_MAPPING_FILE,
+                force_refresh=True,
+                progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
+            )
+            pbar.empty()
+            msg.empty()
+            st.session_state.active_parquet = pq
+            st.session_state.active_meta = m_out
+            st.rerun()
+    st.stop()
 
-def on_toggle_add_to_filter(key_prefix, matching_options, available_options):
-    new_val = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
-    committed = st.session_state.get(f"committed_base_{key_prefix}", set())
-    chk_all = st.session_state.get(f"{key_prefix}_chk_all_results", False)
-    selected_in_search = set(matching_options) if chk_all else {
-        opt for opt in matching_options if st.session_state.get(f"{key_prefix}_chk_{opt}", False)
-    }
-    if new_val:
-        for opt in available_options:
-            choice_dict[opt] = (opt in committed or opt in selected_in_search)
+pq_mtime = os.path.getmtime(active_parquet)
+master_domains = cached_domains(active_parquet, pq_mtime)
+export_state = get_duckdb_export_server()
+
+# ----------------- EXCEL AUTOFILTER POPOVER ENGINE (RULE #7) -----------------
+def _init_choices(col_key: str, all_opts: List[str]):
+    store = st.session_state.user_choices
+    if col_key not in store:
+        store[col_key] = {opt: True for opt in all_opts}
     else:
-        for opt in available_options:
-            choice_dict[opt] = (opt in selected_in_search)
+        existing = store[col_key]
+        store[col_key] = {opt: existing.get(opt, True) for opt in all_opts}
+    return store[col_key]
 
-def on_toggle_search_results(key_prefix, matching_options, available_options):
-    new_val = st.session_state.get(f"{key_prefix}_chk_all_results", False)
-    add_to_curr = st.session_state.get(f"{key_prefix}_chk_add_to_filter", False)
-    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
-    committed = st.session_state.get(f"committed_base_{key_prefix}", set())
-    for opt in matching_options:
-        st.session_state[f"{key_prefix}_chk_{opt}"] = new_val
-    if new_val:
-        if add_to_curr:
-            for opt in available_options:
-                choice_dict[opt] = (opt in committed or opt in matching_options)
+
+for dim in FILTER_DIMENSIONS:
+    _init_choices(dim["col"], master_domains.get(dim["col"], []))
+
+
+def _on_chk_toggle(col_key: str, opt: str, is_search: bool, avail: List[str], matches: List[str]):
+    wkey = f"af_{col_key}_chk_{opt}"
+    val = bool(st.session_state.get(wkey, False))
+    cdict = st.session_state.user_choices[col_key]
+    add_merge = st.session_state.get(f"af_{col_key}_add_merge", False)
+    committed = st.session_state.committed_bases.get(col_key, set())
+    if is_search:
+        sel_search = {o for o in matches if (st.session_state.get(f"af_{col_key}_chk_{o}", False) if o != opt else val)}
+        for o in avail:
+            cdict[o] = (o in committed or o in sel_search) if add_merge else (o in sel_search)
+        st.session_state[f"af_{col_key}_all_results"] = (len(sel_search) == len(matches) and len(matches) > 0)
+    else:
+        cdict[opt] = val
+
+
+def _on_select_all(col_key: str, avail: List[str]):
+    new_val = bool(st.session_state.get(f"af_{col_key}_select_all", True))
+    cdict = st.session_state.user_choices[col_key]
+    for o in avail:
+        cdict[o] = new_val
+        st.session_state[f"af_{col_key}_chk_{o}"] = new_val
+
+
+def _on_toggle_add_merge(col_key: str, matches: List[str], avail: List[str]):
+    add_merge = bool(st.session_state.get(f"af_{col_key}_add_merge", False))
+    cdict = st.session_state.user_choices[col_key]
+    committed = st.session_state.committed_bases.get(col_key, set())
+    chk_all = bool(st.session_state.get(f"af_{col_key}_all_results", False))
+    sel_search = set(matches) if chk_all else {o for o in matches if st.session_state.get(f"af_{col_key}_chk_{o}", False)}
+    for o in avail:
+        cdict[o] = (o in committed or o in sel_search) if add_merge else (o in sel_search)
+
+
+def _on_toggle_search_all(col_key: str, matches: List[str], avail: List[str]):
+    new_val = bool(st.session_state.get(f"af_{col_key}_all_results", False))
+    add_merge = bool(st.session_state.get(f"af_{col_key}_add_merge", False))
+    cdict = st.session_state.user_choices[col_key]
+    committed = st.session_state.committed_bases.get(col_key, set())
+    for o in matches:
+        st.session_state[f"af_{col_key}_chk_{o}"] = new_val
+    for o in avail:
+        if new_val:
+            cdict[o] = (o in committed or o in matches) if add_merge else (o in matches)
         else:
-            for opt in available_options:
-                choice_dict[opt] = (opt in matching_options)
-    else:
-        if add_to_curr:
-            for opt in available_options:
-                choice_dict[opt] = (opt in committed and opt not in matching_options)
-        else:
-            for opt in available_options:
-                choice_dict[opt] = False
+            cdict[o] = (o in committed and o not in matches) if add_merge else False
 
-def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
-    """
-    Renders an openable dropdown filter with exact Excel AutoFilter mechanics:
-    search box at top, master (Select All) / (Select All Search Results),
-    Add current selection to filter, and individual option checkboxes (no push buttons).
-    """
-    choice_dict = st.session_state[f"user_choices_{key_prefix}"]
 
-    # Initialize committed base snapshot if not present
-    base_key = f"committed_base_{key_prefix}"
-    if base_key not in st.session_state:
-        st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
+def render_autofilter(label: str, col_key: str, avail: List[str]) -> List[str]:
+    cdict = st.session_state.user_choices[col_key]
+    if col_key not in st.session_state.committed_bases:
+        st.session_state.committed_bases[col_key] = {o for o in avail if cdict.get(o, True)}
 
-    # Pre-render search query detection: reset search results to UNCHECKED so user explicitly chooses
-    current_search = st.session_state.get(f"{key_prefix}_search_box", "").strip()
-    last_search_key = f"{key_prefix}_last_search"
-    last_search = st.session_state.get(last_search_key, "")
+    cur_search = st.session_state.get(f"af_{col_key}_search", "").strip()
+    last_search = st.session_state.last_searches.get(col_key, "")
+    if cur_search and cur_search != last_search:
+        st.session_state.committed_bases[col_key] = {o for o in avail if cdict.get(o, True)}
+        for o in avail:
+            if cur_search.lower() in o.lower():
+                st.session_state[f"af_{col_key}_chk_{o}"] = False
+        st.session_state[f"af_{col_key}_all_results"] = False
+        st.session_state[f"af_{col_key}_add_merge"] = False
+        st.session_state.last_searches[col_key] = cur_search
+    elif not cur_search and last_search:
+        st.session_state.committed_bases[col_key] = {o for o in avail if cdict.get(o, True)}
+        st.session_state.last_searches[col_key] = ""
 
-    if current_search and current_search != last_search:
-        # Snapshot previous active selection as committed base before switching queries
-        st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
-        matching_now = [opt for opt in available_options if current_search.lower() in str(opt).lower()]
-        # Do NOT auto-check: search results start UNCHECKED
-        for opt in matching_now:
-            st.session_state[f"{key_prefix}_chk_{opt}"] = False
-        st.session_state[f"{key_prefix}_chk_all_results"] = False
-        st.session_state[f"{key_prefix}_chk_add_to_filter"] = False
-        st.session_state[last_search_key] = current_search
-    elif not current_search and last_search:
-        # Query cleared: snapshot current selection as committed base
-        st.session_state[base_key] = {opt for opt in available_options if choice_dict.get(opt, True)}
-        st.session_state[last_search_key] = ""
-
-    # Identify active items among currently available options in scope
-    active_selected = [opt for opt in available_options if choice_dict.get(opt, True)]
-    total = len(available_options)
-    n_sel = len(active_selected)
-
+    active_sel = [o for o in avail if cdict.get(o, True)]
+    total, n_sel = len(avail), len(active_sel)
     if total == 0:
-        badge = "0 Available"
+        badge = "0 Avail"
     elif n_sel == total:
         badge = f"All ({total})"
     elif n_sel == 0:
-        badge = "0 Selected"
+        badge = "None"
     elif n_sel == 1:
-        badge = str(active_selected[0])
-        if len(badge) > 16:
-            badge = badge[:13] + "..."
+        badge = active_sel[0][:14] + ("..." if len(active_sel[0]) > 14 else "")
     else:
-        badge = f"{n_sel}/{total} Selected"
+        badge = f"{n_sel}/{total}"
 
-    popover_label = f"{label}: {badge}"
-
-    with st.popover(popover_label, use_container_width=True):
+    with st.popover(f"{label}: {badge}", use_container_width=True):
         st.markdown(f"**{label}**")
         if total > 0:
-            # 1. Search Box at the very top (Excel AutoFilter style)
-            search_query = st.text_input(
-                "Search",
-                key=f"{key_prefix}_search_box",
-                placeholder="🔍 Search...",
-                label_visibility="collapsed"
-            ).strip()
-
-            if search_query:
-                matching_options = [opt for opt in available_options if search_query.lower() in str(opt).lower()]
-            else:
-                matching_options = available_options
-
-            # 2. Pure Excel-style Master Checkboxes (No Push Buttons)
-            if search_query:
-                if f"{key_prefix}_chk_all_results" not in st.session_state:
-                    st.session_state[f"{key_prefix}_chk_all_results"] = False
-
+            sq = st.text_input("Search", key=f"af_{col_key}_search", placeholder="🔍 Search...", label_visibility="collapsed").strip()
+            matches = [o for o in avail if sq.lower() in o.lower()] if sq else avail
+            if sq:
+                st.session_state.setdefault(f"af_{col_key}_all_results", False)
                 st.checkbox(
-                    f"(Select All Search Results) ({len(matching_options)})",
-                    key=f"{key_prefix}_chk_all_results",
-                    on_change=on_toggle_search_results,
-                    args=(key_prefix, matching_options, available_options)
+                    f"(Select All Search Results) ({len(matches)})",
+                    key=f"af_{col_key}_all_results",
+                    on_change=_on_toggle_search_all,
+                    args=(col_key, matches, avail),
                 )
-
-                if f"{key_prefix}_chk_add_to_filter" not in st.session_state:
-                    st.session_state[f"{key_prefix}_chk_add_to_filter"] = False
-
+                st.session_state.setdefault(f"af_{col_key}_add_merge", False)
                 st.checkbox(
                     "Add current selection to filter",
-                    key=f"{key_prefix}_chk_add_to_filter",
-                    on_change=on_toggle_add_to_filter,
-                    args=(key_prefix, matching_options, available_options)
+                    key=f"af_{col_key}_add_merge",
+                    on_change=_on_toggle_add_merge,
+                    args=(col_key, matches, avail),
                 )
             else:
-                all_selected = (n_sel == total and total > 0)
-                st.session_state[f"{key_prefix}_chk_select_all"] = all_selected
-
+                st.session_state[f"af_{col_key}_select_all"] = (n_sel == total)
                 st.checkbox(
                     f"(Select All) ({total})",
-                    key=f"{key_prefix}_chk_select_all",
-                    on_change=on_toggle_select_all,
-                    args=(key_prefix, available_options)
+                    key=f"af_{col_key}_select_all",
+                    on_change=_on_select_all,
+                    args=(col_key, avail),
                 )
-
-            st.markdown("<hr style='margin: 4px 0 8px 0; border: none; border-top: 1px solid #e2e8f0;'/>", unsafe_allow_html=True)
-
-            # 3. Scrollable Container for Options
-            container_height = 240 if len(matching_options) > 6 else min(200, max(80, len(matching_options) * 36))
-            with st.container(height=container_height):
-                if search_query:
-                    if not matching_options:
-                        st.caption(f"No results matching '{search_query}'.")
-                    for opt in matching_options:
-                        widget_key = f"{key_prefix}_chk_{opt}"
-                        current_val = st.session_state.get(widget_key, False)
-                        st.session_state[widget_key] = current_val
-                        st.checkbox(
-                            str(opt),
-                            key=widget_key,
-                            on_change=on_filter_checkbox_toggle,
-                            args=(key_prefix, opt, True, available_options, matching_options)
-                        )
-                else:
-                    for opt in available_options:
-                        widget_key = f"{key_prefix}_chk_{opt}"
-                        current_val = choice_dict.get(opt, True)
-                        st.session_state[widget_key] = current_val
-                        st.checkbox(
-                            str(opt),
-                            key=widget_key,
-                            on_change=on_filter_checkbox_toggle,
-                            args=(key_prefix, opt, False, available_options, available_options)
-                        )
+            st.markdown("<hr style='margin:4px 0 6px 0;border:none;border-top:1px solid #cbd5e1;'/>", unsafe_allow_html=True)
+            h_px = 210 if len(matches) > 6 else min(190, max(76, len(matches) * 34))
+            with st.container(height=h_px):
+                if sq and not matches:
+                    st.caption(f"No results matching '{sq}'.")
+                for o in matches:
+                    wkey = f"af_{col_key}_chk_{o}"
+                    st.session_state[wkey] = st.session_state.get(wkey, False) if sq else cdict.get(o, True)
+                    st.checkbox(
+                        o,
+                        key=wkey,
+                        on_change=_on_chk_toggle,
+                        args=(col_key, o, bool(sq), avail, matches),
+                    )
         else:
-            st.caption("No options available for the current upstream selection.")
+            st.caption("No options in current scope.")
+    return active_sel
 
-    return active_selected
 
-def compute_omnidirectional_filter_options(gran_df, dim_configs):
-    """
-    Computes available options across all configured filter dimensions
-    using high-performance omni-directional (universal bidirectional) cross-filtering (Rule #12).
-    Pre-computes single-pass boolean masks and combines them with vectorized NumPy operations
-    for sub-second responsiveness without compromising filtering integrity.
-    """
-    active_selections = {}
-    is_narrowed = {}
-    dim_masks = {}
+# ----------------- BUILD NARROWED FILTER DICT & OMNIDIRECTIONAL OPTIONS -----------------
+t_q0 = time.time()
+raw_narrowed: Dict[str, List[str]] = {}
+for dim in FILTER_DIMENSIONS:
+    ck = dim["col"]
+    dom = master_domains.get(ck, [])
+    cdict = st.session_state.user_choices.get(ck, {})
+    sel = [o for o in dom if cdict.get(o, True)]
+    if len(sel) < len(dom):
+        raw_narrowed[ck] = sel
 
-    for k, cfg in dim_configs.items():
-        choices = st.session_state.get(f"user_choices_{k}", {})
-        sel = {opt for opt, val in choices.items() if val}
-        active_selections[k] = sel
-        narrowed = (len(sel) < len(cfg["master"]))
-        is_narrowed[k] = narrowed
-        if narrowed:
-            dim_masks[k] = gran_df[cfg["col"]].isin(sel).to_numpy()
+avail_map = cached_omnidirectional(active_parquet, pq_mtime, json.dumps(raw_narrowed, sort_keys=True), master_domains)
 
-    narrowed_keys = [k for k in dim_configs if is_narrowed[k]]
-    avail = {}
+# ----------------- RENDER ALL 24 FILTERS (3 CLEAN BANDS) -----------------
+hdr_c, rst_c = st.columns([5.2, 1.3])
+with hdr_c:
+    render_html("<div class='filter-band-header'>🏛️ Band 1: Administrative Hierarchy (Omnidirectional Filters 1 to 4)</div>")
+with rst_c:
+    if st.button("🔄 Reset All 24 Filters", use_container_width=True):
+        st.session_state.user_choices = {}
+        st.session_state.committed_bases = {}
+        st.session_state.last_searches = {}
+        st.session_state.drilldown_cohort = "all"
+        for k in list(st.session_state.keys()):
+            if k.startswith("af_"):
+                del st.session_state[k]
+        st.rerun()
 
-    for target_k, target_cfg in dim_configs.items():
-        other_masks = [dim_masks[k] for k in narrowed_keys if k != target_k]
-        if other_masks:
-            mask = other_masks[0] if len(other_masks) == 1 else np.logical_and.reduce(other_masks)
-            col_vals = gran_df[target_cfg["col"]].to_numpy()
-            sub_vals = col_vals[mask]
-            avail[target_k] = sorted(pd.unique(sub_vals[pd.notna(sub_vals)]).tolist())
-        else:
-            avail[target_k] = target_cfg["master"]
+band1 = [d for d in FILTER_DIMENSIONS if d["band"] == 1]
+band2 = [d for d in FILTER_DIMENSIONS if d["band"] == 2]
+band3 = [d for d in FILTER_DIMENSIONS if d["band"] == 3]
 
-    return avail
+active_filters: Dict[str, List[str]] = {}
+def _collect(dim_obj, cols_obj, idx):
+    with cols_obj[idx]:
+        ck = dim_obj["col"]
+        sel = render_autofilter(dim_obj["label"], ck, avail_map.get(ck, []))
+        dom = master_domains.get(ck, [])
+        if len(sel) < len(dom):
+            active_filters[ck] = sel
 
-# ----------------- 1. CONTEXTUAL DROPDOWN FILTERS ABOVE SUMMARIES (RULE #7) -----------------
-with st.container():
-    hdr_col, rst_col = st.columns([4, 1])
-    with hdr_col:
-        st.markdown("#### 🔍 Contextual Navigation, Attribute & Rule Filters")
-    with rst_col:
-        if st.button("🔄 Reset All Filters", use_container_width=True):
-            saved_master_dir = st.session_state.get("master_data_dir", "")
-            st.session_state.clear()
-            if saved_master_dir:
-                st.session_state["master_data_dir"] = saved_master_dir
-            st.rerun()
+b1_cols = st.columns(4)
+for i, d in enumerate(band1):
+    _collect(d, b1_cols, i)
 
-    dim_configs = {
-        "discom": {"col": "discom", "master": discom_master},
-        "zone": {"col": "zone", "master": zone_master},
-        "circle": {"col": "circle", "master": circle_master},
-        "div": {"col": "division_name", "master": div_master},
-        "load_cat": {"col": "load_category", "master": load_cat_master},
-        "supply_type": {"col": "supply_type", "master": supply_type_master},
-        "con_status": {"col": "con_status", "master": status_master},
-        "bill_cyc_cd": {"col": "bill_cyc_cd", "master": bill_cyc_master},
-        "inf_bill": {"col": "inf_bill", "master": inf_bill_master},
-        "ca_rule_valid": {"col": "ca_rule_valid", "master": ca_rule_master},
-        "smart_meter_flag": {"col": "smart_meter_flag", "master": smart_meter_master},
-        "billed_flag": {"col": "billed_flag", "master": billed_flag_master},
-        "oa_config_flag": {"col": "oa_config_flag", "master": oa_config_master},
-    }
+render_html("<div class='filter-band-header'>⚡ Band 2: Operational, Billing & Rule Flags (Filters 5 to 12)</div>")
+b2_cols = st.columns(4)
+for i, d in enumerate(band2[:4]):
+    _collect(d, b2_cols, i)
+b2_cols2 = st.columns(4)
+for i, d in enumerate(band2[4:]):
+    _collect(d, b2_cols2, i)
 
-    avail_options = compute_omnidirectional_filter_options(gran_df, dim_configs)
+render_html("<div class='filter-band-header'>📟 Band 3: Metering, Reading & Connection Profile (Filters 13 to 24)</div>")
+b3_cols1 = st.columns(6)
+for i, d in enumerate(band3[:6]):
+    _collect(d, b3_cols1, i)
+b3_cols2 = st.columns(6)
+for i, d in enumerate(band3[6:]):
+    _collect(d, b3_cols2, i)
 
-    # Row 1: Administrative Hierarchy (Omni-Directional Cascading)
-    f_c1, f_c2, f_c3, f_c4 = st.columns(4)
-    with f_c1:
-        active_discoms = render_hierarchical_checkbox_dropdown("1. DISCOMs", avail_options["discom"], "discom")
-    with f_c2:
-        active_zones = render_hierarchical_checkbox_dropdown("2. ZONES", avail_options["zone"], "zone")
-    with f_c3:
-        active_circles = render_hierarchical_checkbox_dropdown("3. CIRCLES", avail_options["circle"], "circle")
-    with f_c4:
-        active_divs = render_hierarchical_checkbox_dropdown("4. DIVISIONS", avail_options["div"], "div")
+filters_json = json.dumps(active_filters, sort_keys=True)
 
-    # Row 2: Consumer & Billing Attributes (Omni-Directional Cascading)
-    f_r1, f_r2, f_r3, f_r4 = st.columns(4)
-    with f_r1:
-        active_load_cats = render_hierarchical_checkbox_dropdown("5. LOAD RANGE", avail_options["load_cat"], "load_cat")
-    with f_r2:
-        active_supply_types = render_hierarchical_checkbox_dropdown("6. SUPPLY TYPE", avail_options["supply_type"], "supply_type")
-    with f_r3:
-        active_statuses = render_hierarchical_checkbox_dropdown("7. CONNECTION STATUS", avail_options["con_status"], "con_status")
-    with f_r4:
-        active_bill_cycs = render_hierarchical_checkbox_dropdown("8. BILL_CYC_CD", avail_options["bill_cyc_cd"], "bill_cyc_cd")
-
-    # Row 3: Billing Rules & Derived Flags (Omni-Directional Cascading)
-    f_b1, f_b2, f_b3, f_b4, f_b5 = st.columns(5)
-    with f_b1:
-        active_inf_bills = render_hierarchical_checkbox_dropdown("9. INF_BILL", avail_options["inf_bill"], "inf_bill")
-    with f_b2:
-        active_ca_rules = render_hierarchical_checkbox_dropdown("10. CA RULE (≤ ₹10k/kW)", avail_options["ca_rule_valid"], "ca_rule_valid")
-    with f_b3:
-        active_smart_meters = render_hierarchical_checkbox_dropdown("11. SMART METER FLAG", avail_options["smart_meter_flag"], "smart_meter_flag")
-    with f_b4:
-        active_billed_flags = render_hierarchical_checkbox_dropdown("12. BILLED FLAG", avail_options["billed_flag"], "billed_flag")
-    with f_b5:
-        active_oa_configs = render_hierarchical_checkbox_dropdown("13. OA_CONFIG FLAG", avail_options["oa_config_flag"], "oa_config_flag")
-
-# Apply active selections simultaneously using fast narrowed-only NumPy filtering (Rule #12)
-filter_conditions = []
-if len(active_discoms) < len(discom_master):
-    filter_conditions.append(gran_df["discom"].isin(active_discoms).to_numpy())
-if len(active_zones) < len(zone_master):
-    filter_conditions.append(gran_df["zone"].isin(active_zones).to_numpy())
-if len(active_circles) < len(circle_master):
-    filter_conditions.append(gran_df["circle"].isin(active_circles).to_numpy())
-if len(active_divs) < len(div_master):
-    filter_conditions.append(gran_df["division_name"].isin(active_divs).to_numpy())
-if len(active_load_cats) < len(load_cat_master):
-    filter_conditions.append(gran_df["load_category"].isin(active_load_cats).to_numpy())
-if len(active_supply_types) < len(supply_type_master):
-    filter_conditions.append(gran_df["supply_type"].isin(active_supply_types).to_numpy())
-if len(active_statuses) < len(status_master):
-    filter_conditions.append(gran_df["con_status"].isin(active_statuses).to_numpy())
-if len(active_bill_cycs) < len(bill_cyc_master):
-    filter_conditions.append(gran_df["bill_cyc_cd"].isin(active_bill_cycs).to_numpy())
-if len(active_inf_bills) < len(inf_bill_master):
-    filter_conditions.append(gran_df["inf_bill"].isin(active_inf_bills).to_numpy())
-if len(active_ca_rules) < len(ca_rule_master):
-    filter_conditions.append(gran_df["ca_rule_valid"].isin(active_ca_rules).to_numpy())
-if len(active_smart_meters) < len(smart_meter_master):
-    filter_conditions.append(gran_df["smart_meter_flag"].isin(active_smart_meters).to_numpy())
-if len(active_billed_flags) < len(billed_flag_master):
-    filter_conditions.append(gran_df["billed_flag"].isin(active_billed_flags).to_numpy())
-if len(active_oa_configs) < len(oa_config_master):
-    filter_conditions.append(gran_df["oa_config_flag"].isin(active_oa_configs).to_numpy())
-
-if not filter_conditions:
-    df_filtered = gran_df
-elif len(filter_conditions) == 1:
-    df_filtered = gran_df[filter_conditions[0]]
-else:
-    df_filtered = gran_df[np.logical_and.reduce(filter_conditions)]
-
-st.markdown("---")
-
-# ----------------- 2. DYNAMIC READABLE KPI CARDS (2 ROWS OF 3 — INDIAN NUMBERING) -----------------
-total_consumers = int(df_filtered["matching_consumers"].sum())
-paying_consumers = int(df_filtered["paying_consumers"].sum())
-total_paid = float(df_filtered["total_paid_amt"].sum())
-ca_consumers = int(df_filtered["ca_consumers"].sum())
-total_ca = float(df_filtered["current_assessment"].sum())
-total_outst = float(df_filtered["total_outstanding"].sum())
-
-paid_cr = total_paid / 1e7
-ca_cr = total_ca / 1e7
-outst_cr = total_outst / 1e7
-compliance_pct = (paying_consumers / total_consumers * 100) if total_consumers > 0 else 0.0
-
-# Active scope descriptions for KPI cards
-if len(active_discoms) == len(discom_master):
-    scope_discom = "All DISCOMs"
-elif len(active_discoms) == 1:
-    scope_discom = str(active_discoms[0])
-elif len(active_discoms) == 0:
-    scope_discom = "No DISCOM"
-else:
-    scope_discom = f"{len(active_discoms)} DISCOMs"
-
-if len(active_divs) == len(div_master):
-    scope_div = "All Divisions"
-elif len(active_divs) == 1:
-    scope_div = str(active_divs[0])
-elif len(active_divs) == 0:
-    scope_div = "No Division"
-else:
-    scope_div = f"{len(active_divs)} Divisions"
-
-# ----------------- STRICT 1:1 DYNAMIC DOWNLOAD SERVER & FILTER PAYLOAD -----------------
-export_state = get_export_server_state(DOSSIERS_DIR)
-
-active_dl_filters = {}
-if len(active_discoms) < len(discom_master):
-    active_dl_filters["discom"] = active_discoms
-if len(active_zones) < len(zone_master):
-    active_dl_filters["zone"] = active_zones
-if len(active_circles) < len(circle_master):
-    active_dl_filters["circle"] = active_circles
-if len(active_divs) < len(div_master):
-    active_dl_filters["division_name"] = active_divs
-    # Narrow directly to matching DIV* files when division selection is small
-    active_dl_filters["division_code"] = sorted(df_filtered["division_code"].dropna().unique().tolist()) if not df_filtered.empty else []
-elif not df_filtered.empty:
-    _scoped_div_codes = df_filtered["division_code"].dropna().unique().tolist()
-    if 0 < len(_scoped_div_codes) <= 40:
-        active_dl_filters["division_code"] = sorted(_scoped_div_codes)
-if len(active_load_cats) < len(load_cat_master):
-    active_dl_filters["load_category"] = active_load_cats
-if len(active_supply_types) < len(supply_type_master):
-    active_dl_filters["supply_type"] = active_supply_types
-if len(active_statuses) < len(status_master):
-    active_dl_filters["con_status"] = active_statuses
-if len(active_bill_cycs) < len(bill_cyc_master):
-    active_dl_filters["bill_cyc_cd"] = active_bill_cycs
-if len(active_inf_bills) < len(inf_bill_master):
-    active_dl_filters["inf_bill"] = active_inf_bills
-if len(active_ca_rules) < len(ca_rule_master):
-    active_dl_filters["ca_rule_valid"] = active_ca_rules
-if len(active_smart_meters) < len(smart_meter_master):
-    active_dl_filters["smart_meter_flag"] = active_smart_meters
-if len(active_billed_flags) < len(billed_flag_master):
-    active_dl_filters["billed_flag"] = active_billed_flags
-if len(active_oa_configs) < len(oa_config_master):
-    active_dl_filters["oa_config_flag"] = active_oa_configs
-
-# Determine clean stem name reflecting active scope
-if len(active_divs) == 1 and not df_filtered.empty:
-    kpi_slug = str(df_filtered["division_code"].iloc[0])
-elif len(active_discoms) == 1:
-    kpi_slug = str(active_discoms[0])
-elif len(active_load_cats) == 1:
-    kpi_slug = load_range_slug(active_load_cats[0])
-elif active_dl_filters:
-    kpi_slug = "FILTERED_SCOPE"
-else:
-    kpi_slug = "ALL_UP"
-
-kpi_m_link, kpi_m_fname = register_download_url(export_state, active_dl_filters, "matching", total_consumers, kpi_slug)
-kpi_p_link, kpi_p_fname = register_download_url(export_state, active_dl_filters, "paying", paying_consumers, kpi_slug)
-kpi_c_link, kpi_c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_consumers, kpi_slug)
-kpi_o_link, kpi_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, kpi_slug)
-
-# Filtered Grand Total links (strictly preserve all 13 active filters — never leak unfiltered ALL_UP!)
-gt_m_link, gt_m_fname = kpi_m_link, kpi_m_fname
-gt_p_link, gt_p_fname = kpi_p_link, kpi_p_fname
-gt_c_link, gt_c_fname = kpi_c_link, kpi_c_fname
-gt_o_link, gt_o_fname = kpi_o_link, kpi_o_fname
-
-ca_rule_badge = ", ".join(active_ca_rules) if active_ca_rules else "None"
-inf_bill_badge = ", ".join(active_inf_bills) if active_inf_bills else "None"
+# ----------------- KPI SUMMARY & REAL-TIME TELEMETRY BAR -----------------
+kpi = cached_kpi(active_parquet, pq_mtime, filters_json)
+query_ms = (time.time() - t_q0) * 1000.0
+total_loaded = int(meta.get("row_count") or kpi["total_rows"])
+scope_pct = (kpi["total_rows"] / total_loaded * 100.0) if total_loaded > 0 else 0.0
+is_filtered = len(active_filters) > 0
+pill_color = "#F59E0B" if is_filtered else "#10B981"
+pill_label = f"🟡 {len(active_filters)} FILTER(S) ACTIVE" if is_filtered else "🟢 ALL 24 FILTERS FULL SCOPE"
+active_filter_text = " | ".join(
+    f"{k} ({len(v)} sel)" for k, v in active_filters.items()
+) if is_filtered else "No Active Restrictions — All Qualifying Consumers in Scope"
 
 render_html(f"""
-<div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 8px;">
-    <div class="kpi-card">
-        <div class="kpi-title">Matching Consumers (OPR=Y, LOAD ≥ 5 KW)</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}">{format_in(total_consumers)}</a></div>
-        <div class="kpi-subtext">Active Scope: <b>{html.escape(scope_discom)}</b> | {html.escape(scope_div)}</div>
+<div style="background:linear-gradient(90deg,#0F172A 0%,#1E293B 100%);border:1px solid #334155;border-radius:10px;padding:10px 16px;margin:10px 0 12px 0;">
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:5px;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="background:{pill_color}22;color:{pill_color};border:1px solid {pill_color};font-size:0.74rem;font-weight:700;padding:2px 9px;border-radius:9999px;">{pill_label}</span>
+            <span style="font-size:0.84rem;color:#94A3B8;">Scope:</span>
+            <span style="font-size:0.86rem;font-weight:700;color:#F8FAFC;">{format_in(kpi['total_consumers'])} distinct / {format_in(total_loaded)} loaded</span>
+            <span style="font-size:0.80rem;color:#38BDF8;font-weight:700;">({scope_pct:.1f}%)</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:0.80rem;">
+            <span style="color:#94A3B8;">⚡ Billing: <b style="color:#10B981;">{kpi['billing_ratio']:.1f}%</b></span>
+            <span style="color:#94A3B8;">💰 Assessment: <b style="color:#38BDF8;">{format_currency_dual(kpi['current_assessment'])}</b></span>
+            <span style="color:#94A3B8;">💳 Realization: <b style="color:#10B981;">{format_currency_dual(kpi['payment_amount'])}</b></span>
+            <span style="background:#334155;color:#E2E8F0;font-size:0.72rem;padding:2px 7px;border-radius:4px;">⚡ {query_ms:.0f} ms (DuckDB)</span>
+        </div>
     </div>
-    <div class="kpi-card">
-        <div class="kpi-title">Paying Consumers Realization</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}">{format_in(paying_consumers)}</a></div>
-        <div class="kpi-subtext">Compliance Ratio: <b>{compliance_pct:.1f}%</b> of total matching</div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-title">Current Assessment Accounts</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}">{format_in(ca_consumers)}</a></div>
-        <div class="kpi-subtext">CA Rule: <b>{html.escape(ca_rule_badge)}</b> | INF_BILL: <b>{html.escape(inf_bill_badge)}</b></div>
-    </div>
-</div>
-<div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px;">
-    <div class="kpi-card">
-        <div class="kpi-title">Total Paid Amount Realization</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" style="color:#059669 !important;">₹ {format_in(paid_cr, 2)} Cr</a></div>
-        <div class="kpi-subtext">Full Sum: <b>{format_in(total_paid, 2, prefix='₹ ')}</b></div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-title">Current Assessment Amount</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" style="color:#0284c7 !important;">₹ {format_in(ca_cr, 2)} Cr</a></div>
-        <div class="kpi-subtext">Full Sum: <b>{format_in(total_ca, 2, prefix='₹ ')}</b></div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-title">Total Cumulative Outstanding</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_o_link}" style="color:#dc2626 !important;">₹ {format_in(outst_cr, 2)} Cr</a></div>
-        <div class="kpi-subtext">Full Sum: <b>{format_in(total_outst, 2, prefix='₹ ')}</b></div>
+    <div style="font-size:0.76rem;color:#94A3B8;border-top:1px solid #33415566;padding-top:5px;">
+        <b>🎯 Active Filters:</b> <span style="color:{'#FDE047' if is_filtered else '#CBD5E1'};">{html.escape(active_filter_text)}</span>
+        &nbsp;•&nbsp;<span style="color:#10B981;font-weight:600;">✓ Rule #6 Strict 1:1 Parity Hyperlinks Active</span>
     </div>
 </div>
 """)
 
-# ----------------- TABS NAVIGATION -----------------
-tab1, tab2, tab3, tab4 = st.tabs([
-    "📊 DISCOM & Zone Aggregate Summary", 
-    "🏢 Division Master Breakdown & Dossiers", 
-    "⚡ Category & Supply Type Breakdowns",
-    "📋 Extraction Criteria & Methodology"
-])
+# Register KPI streaming download links (all 1:1 parity!)
+scope_stem = "FILTERED" if is_filtered else "ALL_UP"
+kpi_url_all, _ = make_download_url(export_state, active_parquet, active_filters, "all", kpi["total_rows"], scope_stem)
+kpi_url_billed, _ = make_download_url(export_state, active_parquet, active_filters, "billed", kpi["billed_consumers"], scope_stem)
+kpi_url_unbilled, _ = make_download_url(export_state, active_parquet, active_filters, "unbilled", kpi["unbilled_consumers"], scope_stem)
+kpi_url_paid, _ = make_download_url(export_state, active_parquet, active_filters, "paid", kpi["payment_count"], scope_stem)
+kpi_url_ca, _ = make_download_url(export_state, active_parquet, active_filters, "ca", kpi["ca_consumers"], scope_stem)
+kpi_url_out, _ = make_download_url(export_state, active_parquet, active_filters, "outstanding", kpi["outstanding_consumers"], scope_stem)
 
-# ----------------- TAB 1: DISCOM & ZONE SUMMARY WITH GRAND TOTAL & HYPERLINKS -----------------
-with tab1:
-    st.subheader("DISCOM-Wise Aggregate Summary (with Grand Total & Superset Dossier Hyperlinks)")
-    st.caption("Click on any DISCOM Name, Matching Consumers, or the Download Action link to download the complete superset consumer dossier.")
+curr_cohort = st.session_state.drilldown_cohort
 
-    discom_agg = df_filtered.groupby("discom", as_index=False).agg({
-        "matching_consumers": "sum",
-        "paying_consumers": "sum",
-        "total_paid_amt": "sum",
-        "ca_consumers": "sum",
-        "current_assessment": "sum",
-        "total_outstanding": "sum"
-    }).sort_values(by="matching_consumers", ascending=False)
-
-    # Build HTML table with clickable hyperlinks using fast itertuples
-    table_rows_html = []
-    for row in discom_agg.itertuples(index=False):
-        d_name = str(row.discom)
-        m_cnt = int(row.matching_consumers)
-        p_cnt = int(row.paying_consumers)
-        ca_cnt = int(row.ca_consumers)
-        p_amt = float(row.total_paid_amt)
-        c_amt = float(row.current_assessment)
-        o_amt = float(row.total_outstanding)
-        comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
-
-        p_cr = p_amt / 1e7
-        c_cr = c_amt / 1e7
-        o_cr = o_amt / 1e7
-
-        # Strict 1:1 filtered download links preserving all 13 active filters + DISCOM row
-        row_ov = {"discom": [d_name]}
-        m_link, m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, d_name, overrides=row_ov)
-        p_link, p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, d_name, overrides=row_ov)
-        c_link, c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, d_name, overrides=row_ov)
-        o_link, o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, d_name, overrides=row_ov)
-
-        c_dname = make_cell_link(d_name, m_link, m_fname, is_numeric=False)
-        c_mcnt = make_cell_link(format_in(m_cnt), m_link, m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(format_in(p_cnt), p_link, p_fname, is_numeric=True)
-        c_comp = make_cell_link(f"{comp:.1f}%", p_link, p_fname, is_numeric=True)
-        c_pcr = make_cell_link(f"₹ {format_in(p_cr, 2)} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_ccr = make_cell_link(f"₹ {format_in(c_cr, 2)} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_ocr = make_cell_link(f"₹ {format_in(o_cr, 2)} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-        c_pamt = make_cell_link(format_in(p_amt, 2, prefix="₹ "), p_link, p_fname, is_numeric=True)
-        btn_cell = f'<a class="action-btn" href="{m_link}">⬇️ Download {d_name} ({format_in(m_cnt)} Accts)</a>'
-
-        table_rows_html.append(f"""
-        <tr>
-            <td>{c_dname}</td>
-            <td class="num">{c_mcnt}</td>
-            <td class="num">{c_pcnt}</td>
-            <td class="num">{c_comp}</td>
-            <td class="num">{c_pcr}</td>
-            <td class="num">{c_ccr}</td>
-            <td class="num">{c_ocr}</td>
-            <td class="num">{c_pamt}</td>
-            <td style="text-align:center;">{btn_cell}</td>
-        </tr>
-        """)
-
-    # Sticky Grand Total Row with strict 1:1 metric count download links (Indian Numbering)
-    gt_d_cell = make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)
-    gt_m_cell = make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)
-    gt_p_cell = make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)
-    gt_comp_cell = make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)
-    gt_pcr_cell = make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)
-    gt_ccr_cell = make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)
-    gt_ocr_cell = make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)
-    gt_pamt_cell = make_cell_link(format_in(total_paid, 2, prefix="₹ "), gt_p_link, gt_p_fname, is_gt=True)
-    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_m_link}">⬇️ Download Filtered ({format_in(total_consumers)} Accts)</a>'
-
-    gt_row_html = f"""
-    <tr class="grand-total-row">
-        <td>{gt_d_cell}</td>
-        <td class="num">{gt_m_cell}</td>
-        <td class="num">{gt_p_cell}</td>
-        <td class="num">{gt_comp_cell}</td>
-        <td class="num">{gt_pcr_cell}</td>
-        <td class="num">{gt_ccr_cell}</td>
-        <td class="num">{gt_ocr_cell}</td>
-        <td class="num">{gt_pamt_cell}</td>
-        <td style="text-align:center;">{gt_btn_cell}</td>
-    </tr>
-    """
-
-    discom_table_html = f"""
-    <div class="table-container">
-        <table class="custom-table">
-            <thead>
-                <tr>
-                    <th>DISCOM Name</th>
-                    <th class="num">Matching Consumers</th>
-                    <th class="num">Paying Consumers</th>
-                    <th class="num">Payment Compliance %</th>
-                    <th class="num">Paid Realization (Cr)</th>
-                    <th class="num">Current Assmt (Cr)</th>
-                    <th class="num">Total Outstanding (Cr)</th>
-                    <th class="num">Total Paid (Exact INR)</th>
-                    <th style="text-align:center;">Superset Dossier Download</th>
-                </tr>
-            </thead>
-            <tbody>
-                {"".join(table_rows_html)}
-                {gt_row_html}
-            </tbody>
-        </table>
+render_html(f"""
+<div class="kpi-grid">
+    <div class="kpi-item {'active-drill' if curr_cohort == 'all' else ''}">
+        <div class="kpi-header-label">1. Total Consumers (DISCOM + ACCT_ID)</div>
+        <div class="kpi-primary-val"><a href="{kpi_url_all}" title="Download exact {format_in(kpi['total_rows'])} rows">{format_in(kpi['total_consumers'])}</a></div>
+        <div class="kpi-secondary-info">Rows in Scope: <b>{format_in(kpi['total_rows'])}</b></div>
     </div>
-    """
-    render_html(discom_table_html)
-
-    # DISCOM Comparison Charts
-    c1, c2 = st.columns(2)
-    with c1:
-        if len(discom_agg) > 0:
-            fig_c = px.bar(
-                discom_agg,
-                x="discom",
-                y=["matching_consumers", "paying_consumers"],
-                barmode="group",
-                title="Matching vs Paying Consumers by DISCOM",
-                labels={"value": "Consumer Accounts", "variable": "Consumer Group"},
-                color_discrete_sequence=["#0284c7", "#10b981"]
-            )
-            fig_c.update_layout(margin=dict(l=20, r=20, t=40, b=20), height=350)
-            st.plotly_chart(fig_c, use_container_width=True)
-
-    with c2:
-        if len(discom_agg) > 0:
-            discom_agg["Paid_Cr"] = (discom_agg["total_paid_amt"] / 1e7).round(2)
-            discom_agg["CA_Cr"] = (discom_agg["current_assessment"] / 1e7).round(2)
-            discom_agg["Outst_Cr"] = (discom_agg["total_outstanding"] / 1e7).round(2)
-            fig_f = px.bar(
-                discom_agg,
-                x="discom",
-                y=["Paid_Cr", "CA_Cr", "Outst_Cr"],
-                barmode="group",
-                title="Financial Metrics by DISCOM (₹ in Crores)",
-                labels={"value": "Amount (₹ Crores)", "variable": "Financial Dimension"},
-                color_discrete_sequence=["#10b981", "#0284c7", "#ef4444"]
-            )
-            fig_f.update_layout(margin=dict(l=20, r=20, t=40, b=20), height=350)
-            st.plotly_chart(fig_f, use_container_width=True)
-
-# ----------------- TAB 2: DIVISION HIERARCHY BREAKDOWN & SUPERSET DOSSIERS -----------------
-with tab2:
-    st.subheader("Division Hierarchy Breakdown & Superset Dossier Downloads")
-    st.caption("Every division row features in-cell download hyperlinks on the Division Code, Division Name, and Matching Count to download the verified superset consumer dossier.")
-
-    div_agg = df_filtered.groupby(
-        ["discom", "zone", "circle", "division_code", "division_name", "district"], 
-        as_index=False
-    ).agg({
-        "matching_consumers": "sum",
-        "paying_consumers": "sum",
-        "total_paid_amt": "sum",
-        "ca_consumers": "sum",
-        "current_assessment": "sum",
-        "total_outstanding": "sum"
-    }).sort_values(by=["discom", "zone", "circle", "division_code"])
-
-    # Search filter inside division table
-    search_q = st.text_input("🔍 Quick Search Divisions (Type division name, code, circle, or district):", "").strip().lower()
-    if search_q:
-        div_agg = div_agg[
-            div_agg["division_code"].str.lower().str.contains(search_q, na=False) |
-            div_agg["division_name"].str.lower().str.contains(search_q, na=False) |
-            div_agg["circle"].str.lower().str.contains(search_q, na=False) |
-            div_agg["zone"].str.lower().str.contains(search_q, na=False) |
-            div_agg["district"].str.lower().str.contains(search_q, na=False)
-        ]
-
-    st.write(f"Showing **{format_in(len(div_agg))}** matching divisions:")
-
-    # Build HTML table for division rows using fast itertuples
-    div_rows_html = []
-    for row in div_agg.itertuples(index=False):
-        d_discom = str(row.discom)
-        d_zone = str(row.zone)
-        d_circle = str(row.circle)
-        d_code = str(row.division_code)
-        d_name = str(row.division_name)
-        d_dist = str(row.district)
-        m_cnt = int(row.matching_consumers)
-        p_cnt = int(row.paying_consumers)
-        ca_cnt = int(row.ca_consumers)
-        p_amt = float(row.total_paid_amt)
-        c_amt = float(row.current_assessment)
-        o_amt = float(row.total_outstanding)
-        comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
-
-        p_cr = p_amt / 1e7
-        c_cr = c_amt / 1e7
-        o_cr = o_amt / 1e7
-
-        # Strict 1:1 filtered download links preserving all 13 active filters + division_code
-        row_ov = {"division_code": [d_code]}
-        m_link, m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, d_code, overrides=row_ov)
-        p_link, p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, d_code, overrides=row_ov)
-        c_link, c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, d_code, overrides=row_ov)
-        o_link, o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, d_code, overrides=row_ov)
-
-        c_discom = make_cell_link(d_discom, m_link, m_fname)
-        c_zone = make_cell_link(d_zone, m_link, m_fname)
-        c_circle = make_cell_link(d_circle, m_link, m_fname)
-        c_code = make_cell_link(d_code, m_link, m_fname)
-        c_name = make_cell_link(html.escape(d_name), m_link, m_fname)
-        c_dist = make_cell_link(d_dist, m_link, m_fname)
-        c_mcnt = make_cell_link(format_in(m_cnt), m_link, m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(format_in(p_cnt), p_link, p_fname, is_numeric=True)
-        c_comp = make_cell_link(f"{comp:.1f}%", p_link, p_fname, is_numeric=True)
-        c_pcr = make_cell_link(f"₹ {format_in(p_cr, 2)} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_ccr = make_cell_link(f"₹ {format_in(c_cr, 2)} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_ocr = make_cell_link(f"₹ {format_in(o_cr, 2)} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-        btn_cell = f'<a class="action-btn" href="{m_link}">⬇️ Download {d_code} ({format_in(m_cnt)} Accts)</a>'
-
-        div_rows_html.append(f"""
-        <tr>
-            <td>{c_discom}</td>
-            <td>{c_zone}</td>
-            <td>{c_circle}</td>
-            <td>{c_code}</td>
-            <td>{c_name}</td>
-            <td>{c_dist}</td>
-            <td class="num">{c_mcnt}</td>
-            <td class="num">{c_pcnt}</td>
-            <td class="num">{c_comp}</td>
-            <td class="num">{c_pcr}</td>
-            <td class="num">{c_ccr}</td>
-            <td class="num">{c_ocr}</td>
-            <td style="text-align:center;">{btn_cell}</td>
-        </tr>
-        """)
-
-    # Sticky Grand Total Row for Divisions (reconciled with displayed search rows)
-    tab2_m = int(div_agg["matching_consumers"].sum())
-    tab2_p = int(div_agg["paying_consumers"].sum())
-    tab2_ca_cnt = int(div_agg["ca_consumers"].sum())
-    tab2_paid_cr = float(div_agg["total_paid_amt"].sum()) / 1e7
-    tab2_ca_cr = float(div_agg["current_assessment"].sum()) / 1e7
-    tab2_out_cr = float(div_agg["total_outstanding"].sum()) / 1e7
-    tab2_comp = (tab2_p / tab2_m * 100) if tab2_m > 0 else 0.0
-    if search_q:
-        tab2_div_ov = {"division_code": sorted(div_agg["division_code"].astype(str).unique().tolist())}
-        t2_gt_m_link, t2_gt_m_fname = register_download_url(export_state, active_dl_filters, "matching", tab2_m, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
-        t2_gt_p_link, t2_gt_p_fname = register_download_url(export_state, active_dl_filters, "paying", tab2_p, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
-        t2_gt_c_link, t2_gt_c_fname = register_download_url(export_state, active_dl_filters, "ca", tab2_ca_cnt, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
-        t2_gt_o_link, t2_gt_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
-    else:
-        t2_gt_m_link, t2_gt_m_fname = gt_m_link, gt_m_fname
-        t2_gt_p_link, t2_gt_p_fname = gt_p_link, gt_p_fname
-        t2_gt_c_link, t2_gt_c_fname = gt_c_link, gt_c_fname
-        t2_gt_o_link, t2_gt_o_fname = gt_o_link, gt_o_fname
-
-    gt_div_d_cell = make_cell_link("ALL", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_z_cell = make_cell_link("FILTERED", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_c_cell = make_cell_link("FILTERED", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_code_cell = make_cell_link("GRAND TOTAL", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_name = make_cell_link(f"TOTAL ({format_in(len(div_agg))} DIVISIONS)", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_dist_cell = make_cell_link("ALL IN SCOPE", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_m_cell = make_cell_link(format_in(tab2_m), t2_gt_m_link, t2_gt_m_fname, is_gt=True)
-    gt_div_p_cell = make_cell_link(format_in(tab2_p), t2_gt_p_link, t2_gt_p_fname, is_gt=True)
-    gt_div_comp = make_cell_link(f"{tab2_comp:.1f}%", t2_gt_p_link, t2_gt_p_fname, is_gt=True)
-    gt_div_pcr = make_cell_link(f"₹ {format_in(tab2_paid_cr, 2)} Cr", t2_gt_p_link, t2_gt_p_fname, is_gt=True)
-    gt_div_ccr = make_cell_link(f"₹ {format_in(tab2_ca_cr, 2)} Cr", t2_gt_c_link, t2_gt_c_fname, is_gt=True)
-    gt_div_ocr = make_cell_link(f"₹ {format_in(tab2_out_cr, 2)} Cr", t2_gt_o_link, t2_gt_o_fname, is_gt=True)
-    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{t2_gt_m_link}">⬇️ Download Filtered ({format_in(tab2_m)} Accts)</a>'
-
-    gt_div_row_html = f"""
-    <tr class="grand-total-row">
-        <td>{gt_div_d_cell}</td>
-        <td>{gt_div_z_cell}</td>
-        <td>{gt_div_c_cell}</td>
-        <td>{gt_div_code_cell}</td>
-        <td>{gt_div_name}</td>
-        <td>{gt_div_dist_cell}</td>
-        <td class="num">{gt_div_m_cell}</td>
-        <td class="num">{gt_div_p_cell}</td>
-        <td class="num">{gt_div_comp}</td>
-        <td class="num">{gt_div_pcr}</td>
-        <td class="num">{gt_div_ccr}</td>
-        <td class="num">{gt_div_ocr}</td>
-        <td style="text-align:center;">{gt_div_btn}</td>
-    </tr>
-    """
-
-    div_table_html = f"""
-    <div class="table-container">
-        <table class="custom-table">
-            <thead>
-                <tr>
-                    <th>DISCOM</th>
-                    <th>Zone Name</th>
-                    <th>Circle Name</th>
-                    <th>Division Code</th>
-                    <th>Division Name</th>
-                    <th>District</th>
-                    <th class="num">Matching Consumers</th>
-                    <th class="num">Paying Consumers</th>
-                    <th class="num">Compliance %</th>
-                    <th class="num">Paid (₹ Cr)</th>
-                    <th class="num">CA (₹ Cr)</th>
-                    <th class="num">Outst (₹ Cr)</th>
-                    <th style="text-align:center;">Superset Dossier Download</th>
-                </tr>
-            </thead>
-            <tbody>
-                {"".join(div_rows_html)}
-                {gt_div_row_html}
-            </tbody>
-        </table>
+    <div class="kpi-item {'active-drill' if curr_cohort == 'billed' else ''}">
+        <div class="kpi-header-label">2. Billed Consumers</div>
+        <div class="kpi-primary-val" style="color:#10B981;"><a href="{kpi_url_billed}">{format_in(kpi['billed_consumers'])}</a></div>
+        <div class="kpi-secondary-info">Billing Ratio: <b>{kpi['billing_ratio']:.1f}%</b></div>
     </div>
-    """
-    render_html(div_table_html)
+    <div class="kpi-item {'active-drill' if curr_cohort == 'unbilled' else ''}">
+        <div class="kpi-header-label">3. Unbilled Consumers</div>
+        <div class="kpi-primary-val" style="color:#F59E0B;"><a href="{kpi_url_unbilled}">{format_in(kpi['unbilled_consumers'])}</a></div>
+        <div class="kpi-secondary-info">Unbilled Ratio: <b>{max(0.0, 100.0 - kpi['billing_ratio']):.1f}%</b></div>
+    </div>
+    <div class="kpi-item">
+        <div class="kpi-header-label">4. Sold Units (Consumption)</div>
+        <div class="kpi-primary-val"><a href="{kpi_url_all}">{format_in(kpi['sold_units_mu'], 2)} <span style="font-size:0.95rem;color:#94A3B8;">MU</span></a></div>
+        <div class="kpi-secondary-info">{format_in(kpi['sold_units_kwh'], 0)} kWh</div>
+    </div>
+</div>
+<div class="kpi-grid">
+    <div class="kpi-item {'active-drill' if curr_cohort == 'ca' else ''}">
+        <div class="kpi-header-label">5. Current Assessment (CA)</div>
+        <div class="kpi-primary-val"><a href="{kpi_url_ca}">{format_currency_dual(kpi['current_assessment'])}</a></div>
+        <div class="kpi-secondary-info">CA Accounts: <a href="{kpi_url_ca}"><b>{format_in(kpi['ca_consumers'])}</b></a></div>
+    </div>
+    <div class="kpi-item">
+        <div class="kpi-header-label">6. CA Excl. Subsidy (CA_EX_SUBS)</div>
+        <div class="kpi-primary-val" style="color:#60A5FA;"><a href="{kpi_url_ca}">{format_currency_dual(kpi['ca_ex_subs'])}</a></div>
+        <div class="kpi-secondary-info">Excluding government subsidy</div>
+    </div>
+    <div class="kpi-item {'active-drill' if curr_cohort == 'paid' else ''}">
+        <div class="kpi-header-label">7. Total Payment Realization</div>
+        <div class="kpi-primary-val" style="color:#10B981;"><a href="{kpi_url_paid}">{format_currency_dual(kpi['payment_amount'])}</a></div>
+        <div class="kpi-secondary-info">Paying Consumers: <a href="{kpi_url_paid}"><b>{format_in(kpi['payment_count'])}</b></a></div>
+    </div>
+    <div class="kpi-item {'active-drill' if curr_cohort == 'outstanding' else ''}">
+        <div class="kpi-header-label">8. Total Outstanding Balance</div>
+        <div class="kpi-primary-val" style="color:#F87171;"><a href="{kpi_url_out}">{format_currency_dual(kpi['total_outstanding'])}</a></div>
+        <div class="kpi-secondary-info">Accounts &gt; 0: <a href="{kpi_url_out}"><b>{format_in(kpi['outstanding_consumers'])}</b></a></div>
+    </div>
+</div>
+""")
 
-    # Summary table export button
-    st.markdown("---")
-    c_exp1, c_exp2 = st.columns([2, 1])
-    with c_exp1:
-        st.write("##### 📄 Export Current Summary Table:")
-        st.caption("Download the hierarchy breakdown table shown above with all filtered columns and summary metrics.")
-    with c_exp2:
-        csv_exp = div_agg.to_csv(index=False).encode('utf-8')
+# Quick Cohort Drilldown Buttons (sync consumer table below)
+dc1, dc2, dc3, dc4, dc5, dc6 = st.columns(6)
+for col_obj, label_txt, coh_key in [
+    (dc1, "🔎 View All Cohort", "all"),
+    (dc2, "🔎 Billed Cohort", "billed"),
+    (dc3, "🔎 Unbilled Cohort", "unbilled"),
+    (dc4, "🔎 Paying Cohort", "paid"),
+    (dc5, "🔎 CA Accounts", "ca"),
+    (dc6, "🔎 Outstanding Dues", "outstanding"),
+]:
+    with col_obj:
+        if st.button(label_txt, key=f"btn_cohort_{coh_key}", use_container_width=True, type="primary" if curr_cohort == coh_key else "secondary"):
+            st.session_state.drilldown_cohort = coh_key
+            st.rerun()
+
+# ----------------- ADMINISTRATIVE HIERARCHY SUMMARY TABLE (EVERY VALUE HYPERLINKED!) -----------------
+st.markdown("---")
+admin_level_map = {
+    "🏛️ DISCOM": "DISCOM",
+    "🏢 Zone": "ZONE_NAME",
+    "🏬 Circle": "CIRCLE_NAME",
+    "⚡ Division": "DIVISION_NAME",
+}
+if len(active_filters.get("DIVISION_NAME", [])) == 1 or len(active_filters.get("CIRCLE_NAME", [])) == 1:
+    def_lvl_idx = 3
+elif len(active_filters.get("ZONE_NAME", [])) == 1:
+    def_lvl_idx = 2
+elif len(active_filters.get("DISCOM", [])) == 1:
+    def_lvl_idx = 1
+else:
+    def_lvl_idx = 0
+
+ah1, ah2, ah3 = st.columns([4.2, 1.5, 1.5])
+with ah1:
+    sel_lvl_label = st.radio(
+        "📊 Summarize Active Scope Down to Administrative Level:",
+        options=list(admin_level_map.keys()),
+        index=def_lvl_idx,
+        horizontal=True,
+    )
+    include_subtotals = st.checkbox(
+        "Include Hierarchical Subtotals (Circle, Zone & DISCOM) + Grand Total",
+        value=True,
+    )
+
+admin_grp_col = admin_level_map[sel_lvl_label]
+admin_df = cached_admin_summary(active_parquet, pq_mtime, filters_json, admin_grp_col, include_subtotals)
+
+with ah2:
+    if not admin_df.empty:
+        xlsx_sum = generate_excel_export(admin_df, sheet_title=f"{admin_grp_col}_Summary")
         st.download_button(
-            "⬇️ Download Filtered Division Summary (CSV)",
-            data=csv_exp,
-            file_name="filtered_division_hierarchy_summary.csv",
+            "📥 Summary (.xlsx)",
+            data=xlsx_sum,
+            file_name=f"MRI_Summary_{admin_grp_col}_{meta.get('billing_period_code', 'period')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+with ah3:
+    if not admin_df.empty:
+        clean_csv = admin_df[[c for c in admin_df.columns if not c.startswith("_")]].to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "📥 Summary (.csv)",
+            data=clean_csv,
+            file_name=f"MRI_Summary_{admin_grp_col}_{meta.get('billing_period_code', 'period')}.csv",
             mime="text/csv",
-            use_container_width=True
+            use_container_width=True,
         )
 
-# ----------------- TAB 3: CATEGORY & SUPPLY TYPE WITH GRAND TOTAL -----------------
-with tab3:
-    st.subheader("Multi-Dimensional Breakdowns (with Grand Total Rows)")
-    st.caption("All financial values and consumer counts are fully visible with exact precision and bold Grand Total rows.")
+if not admin_df.empty:
+    st.caption("Click **any** value in the table below (including Subtotals & Grand Total) to stream-download the exact 1:1 matching consumer list via DuckDB.")
+    hier_cols = [c for c in ["DISCOM", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE", "DIVISION_NAME"] if c in admin_df.columns]
+    thead_html = "".join(f"<th>{html.escape(c)}</th>" for c in hier_cols) + """
+        <th class="num">Total Consumers</th>
+        <th class="num">Billed Consumers</th>
+        <th class="num">Unbilled Consumers</th>
+        <th class="num">Billing %</th>
+        <th class="num">Sold Units (MU)</th>
+        <th class="num">Assessment (₹ Cr)</th>
+        <th class="num">CA Excl. Subsidy (₹ Cr)</th>
+        <th class="num">Paying Consumers</th>
+        <th class="num">Realization (₹ Cr)</th>
+        <th class="num">Outstanding Dues (₹ Cr)</th>
+        <th style="text-align:center;">Download</th>
+    """
+    body_rows = []
+    for rec in admin_df.to_dict(orient="records"):
+        rtype = rec.get("_row_type", "detail")
+        row_cls = "grand-total-row" if rtype == "grand_total" else ("subtotal-row" if rtype == "subtotal" else "")
+        ov = json.loads(rec.get("_scope_json", "{}"))
+        stem = "_".join(str(v[0]) for v in ov.values()) if ov else ("FILTERED" if is_filtered else "ALL_UP")
 
-    col_a, col_b = st.columns(2)
-    with col_a:
-        st.write("##### ⚡ Load Category Breakdown:")
-        load_agg = df_filtered.groupby("load_category", as_index=False).agg({
-            "matching_consumers": "sum",
-            "paying_consumers": "sum",
-            "total_paid_amt": "sum",
-            "ca_consumers": "sum",
-            "current_assessment": "sum",
-            "total_outstanding": "sum"
-        }).sort_values(by="matching_consumers", ascending=False)
+        tot_c = int(rec["Total Consumers"])
+        bil_c = int(rec["Billed Consumers"])
+        unb_c = int(rec["Unbilled Consumers"])
+        pay_c = int(rec["Paying Consumers"])
+        ca_c = int(rec["_ca_cnt"])
+        out_c = int(rec["_out_cnt"])
 
-        load_rows_html = []
-        for row in load_agg.itertuples(index=False):
-            l_cat = str(row.load_category)
-            m_cnt = int(row.matching_consumers)
-            p_cnt = int(row.paying_consumers)
-            ca_cnt = int(row.ca_consumers)
-            p_amt = float(row.total_paid_amt) / 1e7
-            c_amt = float(row.current_assessment) / 1e7
-            o_amt = float(row.total_outstanding) / 1e7
-            comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
+        u_all, _ = make_download_url(export_state, active_parquet, active_filters, "all", tot_c, stem, overrides=ov)
+        u_bil, _ = make_download_url(export_state, active_parquet, active_filters, "billed", bil_c, stem, overrides=ov)
+        u_unb, _ = make_download_url(export_state, active_parquet, active_filters, "unbilled", unb_c, stem, overrides=ov)
+        u_pay, _ = make_download_url(export_state, active_parquet, active_filters, "paid", pay_c, stem, overrides=ov)
+        u_ca, _ = make_download_url(export_state, active_parquet, active_filters, "ca", ca_c, stem, overrides=ov)
+        u_out, _ = make_download_url(export_state, active_parquet, active_filters, "outstanding", out_c, stem, overrides=ov)
 
-            slug = load_range_slug(l_cat)
-            row_ov = {"load_category": [l_cat]}
-            m_url, m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, slug, overrides=row_ov)
-            p_url, p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, slug, overrides=row_ov)
-            c_url, c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, slug, overrides=row_ov)
-            o_url, o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, slug, overrides=row_ov)
-
-            c_cat = make_cell_link(f"<b>{l_cat}</b>", m_url, m_fname)
-            c_mcnt = make_cell_link(format_in(m_cnt), m_url, m_fname, is_numeric=True)
-            c_pcnt = make_cell_link(format_in(p_cnt), p_url, p_fname, is_numeric=True)
-            c_comp = make_cell_link(f"{comp:.1f}%", p_url, p_fname, is_numeric=True)
-            c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", p_url, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-            c_camt = make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", c_url, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-            c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", o_url, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-
-            load_rows_html.append(f"""
-            <tr>
-                <td>{c_cat}</td>
-                <td class="num">{c_mcnt}</td>
-                <td class="num">{c_pcnt}</td>
-                <td class="num">{c_comp}</td>
-                <td class="num">{c_pamt}</td>
-                <td class="num">{c_camt}</td>
-                <td class="num">{c_oamt}</td>
-            </tr>
-            """)
-
-        load_gt_html = f"""
-        <tr class="grand-total-row">
-            <td>{make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
-        </tr>
-        """
-
-        load_table_html = f"""
-        <div class="table-container" style="max-height: 380px;">
-            <table class="custom-table">
-                <thead>
-                    <tr>
-                        <th>Load Category</th>
-                        <th class="num">Matching Consumers</th>
-                        <th class="num">Paying Consumers</th>
-                        <th class="num">Compliance %</th>
-                        <th class="num">Paid (₹ Cr)</th>
-                        <th class="num">CA (₹ Cr)</th>
-                        <th class="num">Outst (₹ Cr)</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {"".join(load_rows_html)}
-                    {load_gt_html}
-                </tbody>
-            </table>
-        </div>
-        """
-        render_html(load_table_html)
-
-    with col_b:
-        st.write("##### 🔌 Connection Status (CON_STATUS) Breakdown:")
-        cs_agg = df_filtered.groupby("con_status", as_index=False).agg({
-            "matching_consumers": "sum",
-            "paying_consumers": "sum",
-            "total_paid_amt": "sum",
-            "total_outstanding": "sum"
-        }).sort_values(by="matching_consumers", ascending=False)
-
-        cs_rows_html = []
-        for row in cs_agg.itertuples(index=False):
-            cs_val = str(row.con_status)
-            m_cnt = int(row.matching_consumers)
-            p_cnt = int(row.paying_consumers)
-            p_amt = float(row.total_paid_amt) / 1e7
-            o_amt = float(row.total_outstanding) / 1e7
-            comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
-
-            row_ov = {"con_status": [cs_val]}
-            cs_m_link, cs_m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, f"STATUS_{cs_val}", overrides=row_ov)
-            cs_p_link, cs_p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, f"STATUS_{cs_val}", overrides=row_ov)
-            cs_o_link, cs_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, f"STATUS_{cs_val}", overrides=row_ov)
-
-            c_cs = make_cell_link(f"<b>{html.escape(cs_val)}</b>", cs_m_link, cs_m_fname)
-            c_mcnt = make_cell_link(format_in(m_cnt), cs_m_link, cs_m_fname, is_numeric=True)
-            c_pcnt = make_cell_link(format_in(p_cnt), cs_p_link, cs_p_fname, is_numeric=True)
-            c_comp = make_cell_link(f"{comp:.1f}%", cs_p_link, cs_p_fname, is_numeric=True)
-            c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", cs_p_link, cs_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-            c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", cs_o_link, cs_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-
-            cs_rows_html.append(f"""
-            <tr>
-                <td>{c_cs}</td>
-                <td class="num">{c_mcnt}</td>
-                <td class="num">{c_pcnt}</td>
-                <td class="num">{c_comp}</td>
-                <td class="num">{c_pamt}</td>
-                <td class="num">{c_oamt}</td>
-            </tr>
-            """)
-
-        cs_gt_html = f"""
-        <tr class="grand-total-row">
-            <td>{make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
-        </tr>
-        """
-
-        cs_table_html = f"""
-        <div class="table-container" style="max-height: 380px;">
-            <table class="custom-table">
-                <thead>
-                    <tr>
-                        <th>Status Code</th>
-                        <th class="num">Matching Consumers</th>
-                        <th class="num">Paying Consumers</th>
-                        <th class="num">Compliance %</th>
-                        <th class="num">Paid (₹ Cr)</th>
-                        <th class="num">Outst (₹ Cr)</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {"".join(cs_rows_html)}
-                    {cs_gt_html}
-                </tbody>
-            </table>
-        </div>
-        """
-        render_html(cs_table_html)
-
-    st.markdown("---")
-    st.write("##### 🏭 Top Supply Types Breakdown (with Grand Total):")
-    st_agg = df_filtered.groupby("supply_type", as_index=False).agg({
-        "matching_consumers": "sum",
-        "paying_consumers": "sum",
-        "total_paid_amt": "sum",
-        "ca_consumers": "sum",
-        "current_assessment": "sum",
-        "total_outstanding": "sum"
-    }).sort_values(by="matching_consumers", ascending=False).head(30)
-
-    st_rows_html = []
-    for row in st_agg.itertuples(index=False):
-        st_code = str(row.supply_type)
-        m_cnt = int(row.matching_consumers)
-        p_cnt = int(row.paying_consumers)
-        ca_cnt = int(row.ca_consumers)
-        p_amt = float(row.total_paid_amt) / 1e7
-        c_amt = float(row.current_assessment) / 1e7
-        o_amt = float(row.total_outstanding) / 1e7
-        comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
-
-        row_ov = {"supply_type": [st_code]}
-        st_m_link, st_m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, f"SUPPLY_{st_code}", overrides=row_ov)
-        st_p_link, st_p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, f"SUPPLY_{st_code}", overrides=row_ov)
-        st_c_link, st_c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, f"SUPPLY_{st_code}", overrides=row_ov)
-        st_o_link, st_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, f"SUPPLY_{st_code}", overrides=row_ov)
-
-        c_st = make_cell_link(f"<b>{html.escape(st_code)}</b>", st_m_link, st_m_fname)
-        c_mcnt = make_cell_link(format_in(m_cnt), st_m_link, st_m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(format_in(p_cnt), st_p_link, st_p_fname, is_numeric=True)
-        c_comp = make_cell_link(f"{comp:.1f}%", st_p_link, st_p_fname, is_numeric=True)
-        c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", st_p_link, st_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_camt = make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", st_c_link, st_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", st_o_link, st_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-
-        st_rows_html.append(f"""
-        <tr>
-            <td>{c_st}</td>
-            <td class="num">{c_mcnt}</td>
-            <td class="num">{c_pcnt}</td>
-            <td class="num">{c_comp}</td>
-            <td class="num">{c_pamt}</td>
-            <td class="num">{c_camt}</td>
-            <td class="num">{c_oamt}</td>
+        h_cells = "".join(
+            f"<td>{cell_link(html.escape(str(rec[c])), u_all, rtype)}</td>"
+            for c in hier_cols
+        )
+        btn_cls = "action-btn action-btn-gt" if rtype == "grand_total" else "action-btn"
+        body_rows.append(f"""
+        <tr class="{row_cls}">
+            {h_cells}
+            <td class="num">{cell_link(format_in(tot_c), u_all, rtype, True)}</td>
+            <td class="num">{cell_link(format_in(bil_c), u_bil, rtype, True, style='color:#047857 !important;' if rtype == 'detail' else '')}</td>
+            <td class="num">{cell_link(format_in(unb_c), u_unb, rtype, True, style='color:#b45309 !important;' if rtype == 'detail' else '')}</td>
+            <td class="num">{cell_link(f"{rec['Billing %']:.1f}%", u_bil, rtype, True)}</td>
+            <td class="num">{cell_link(format_in(rec['Sold Units (MU)'], 2), u_all, rtype, True)}</td>
+            <td class="num">{cell_link(f"₹ {format_in(rec['Assessment (₹ Cr)'], 2)} Cr", u_ca, rtype, True, style='color:#0284c7 !important;' if rtype == 'detail' else '')}</td>
+            <td class="num">{cell_link(f"₹ {format_in(rec['CA Excl. Subsidy (₹ Cr)'], 2)} Cr", u_ca, rtype, True)}</td>
+            <td class="num">{cell_link(format_in(pay_c), u_pay, rtype, True)}</td>
+            <td class="num">{cell_link(f"₹ {format_in(rec['Realization (₹ Cr)'], 2)} Cr", u_pay, rtype, True, style='color:#059669 !important;' if rtype == 'detail' else '')}</td>
+            <td class="num">{cell_link(f"₹ {format_in(rec['Outstanding Dues (₹ Cr)'], 2)} Cr", u_out, rtype, True, style='color:#dc2626 !important;' if rtype == 'detail' else '')}</td>
+            <td style="text-align:center;"><a class="{btn_cls}" href="{u_all}">⬇️ {format_in(tot_c)} Accts</a></td>
         </tr>
         """)
-
-    st_gt_html = f"""
-    <tr class="grand-total-row">
-        <td>{make_cell_link("GRAND TOTAL (ALL SUPPLY TYPES)", gt_m_link, gt_m_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
-        <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
-    </tr>
-    """
-
-    st_table_html = f"""
-    <div class="table-container" style="max-height: 480px;">
+    render_html(f"""
+    <div class="table-container">
         <table class="custom-table">
-            <thead>
-                <tr>
-                    <th>Supply Type Code</th>
-                    <th class="num">Matching Consumers</th>
-                    <th class="num">Paying Consumers</th>
-                    <th class="num">Compliance %</th>
-                    <th class="num">Paid (₹ Cr)</th>
-                    <th class="num">CA (₹ Cr)</th>
-                    <th class="num">Outst (₹ Cr)</th>
-                </tr>
-            </thead>
-            <tbody>
-                {"".join(st_rows_html)}
-                {st_gt_html}
-            </tbody>
+            <thead><tr>{thead_html}</tr></thead>
+            <tbody>{"".join(body_rows)}</tbody>
         </table>
     </div>
-    """
-    render_html(st_table_html)
+    """)
 
-    st.markdown("---")
-    st.write("##### 🔄 Billing Cycle (`BILL_CYC_CD`) & Derived Flag Breakdowns:")
+# ----------------- VISUALIZATIONS & BREAKDOWN TABS -----------------
+st.markdown("---")
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📑 Billing Performance",
+    "⚡ Energy Consumption Analysis",
+    "💰 Revenue & Realization Assessment",
+    "📟 Smart Metering & Open Access",
+    "🔄 Breakdown Tables (1:1 Links)",
+])
 
-    def _render_dim_breakdown(col_name, heading, col_label, max_h=300):
-        st.write(f"**{heading}**")
-        agg = df_filtered.groupby(col_name, as_index=False).agg({
-            "matching_consumers": "sum",
-            "paying_consumers": "sum",
-            "total_paid_amt": "sum",
-            "ca_consumers": "sum",
-            "current_assessment": "sum",
-            "total_outstanding": "sum"
-        }).sort_values(by="matching_consumers", ascending=False)
-        rows_html = []
-        for row in agg.itertuples(index=False):
-            raw_val = str(getattr(row, col_name))
-            val = html.escape(raw_val)
-            m_cnt = int(row.matching_consumers)
-            p_cnt = int(row.paying_consumers)
-            ca_cnt = int(row.ca_consumers)
-            p_amt = float(row.total_paid_amt) / 1e7
-            c_amt = float(row.current_assessment) / 1e7
-            o_amt = float(row.total_outstanding) / 1e7
-            comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
-            row_ov = {col_name: [raw_val]}
-            stem = f"{col_name}_{raw_val}"
-            r_m_link, r_m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, stem, overrides=row_ov)
-            r_p_link, r_p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, stem, overrides=row_ov)
-            r_c_link, r_c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, stem, overrides=row_ov)
-            r_o_link, r_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, stem, overrides=row_ov)
-            rows_html.append(f"""
+with tab1:
+    vc1, vc2 = st.columns([1, 1.7])
+    with vc1:
+        fig_donut = go.Figure(data=[go.Pie(
+            labels=["Billed Consumers", "Unbilled Consumers"],
+            values=[kpi["billed_consumers"], kpi["unbilled_consumers"]],
+            hole=0.55,
+            marker=dict(colors=["#10B981", "#F59E0B"]),
+            textinfo="label+percent",
+        )])
+        fig_donut.update_layout(title="<b>Billed vs Unbilled Consumers</b>", height=320, margin=dict(l=10, r=10, t=40, b=10))
+        st.plotly_chart(fig_donut, use_container_width=True)
+    with vc2:
+        df_b = cached_chart(active_parquet, pq_mtime, filters_json, "billed_by_discom")
+        if not df_b.empty:
+            fig_b = px.bar(
+                df_b, x="DISCOM", y="Consumers", color="BILLED_FLAG", barmode="group",
+                title="<b>Billed vs Unbilled by DISCOM</b>",
+                color_discrete_map={"Billed": "#10B981", "Unbilled": "#F59E0B"},
+                text_auto=True,
+            )
+            fig_b.update_layout(height=320, margin=dict(l=10, r=10, t=40, b=10))
+            st.plotly_chart(fig_b, use_container_width=True)
+
+with tab2:
+    vc1, vc2 = st.columns(2)
+    with vc1:
+        df_ed = cached_chart(active_parquet, pq_mtime, filters_json, "energy_by_discom")
+        if not df_ed.empty:
+            fig_ed = px.bar(df_ed, x="DISCOM", y="MU", color="DISCOM", title="<b>Sold Units (MU) by DISCOM</b>", text_auto=".2f")
+            fig_ed.update_layout(height=320, margin=dict(l=10, r=10, t=40, b=10), showlegend=False)
+            st.plotly_chart(fig_ed, use_container_width=True)
+    with vc2:
+        df_el = cached_chart(active_parquet, pq_mtime, filters_json, "energy_by_load")
+        if not df_el.empty:
+            fig_el = px.bar(df_el, x="LOAD_RANGE", y="MU", color="LOAD_RANGE", title="<b>Sold Units (MU) by Load Range</b>", text_auto=".2f")
+            fig_el.update_layout(height=320, margin=dict(l=10, r=10, t=40, b=10), showlegend=False)
+            st.plotly_chart(fig_el, use_container_width=True)
+
+with tab3:
+    vc1, vc2 = st.columns(2)
+    df_rev = cached_chart(active_parquet, pq_mtime, filters_json, "revenue_by_discom")
+    with vc1:
+        if not df_rev.empty:
+            m_df = df_rev.melt(id_vars="DISCOM", value_vars=["Assessment (₹ Cr)", "CA Excl. Subsidy (₹ Cr)", "Realization (₹ Cr)"], var_name="Metric", value_name="Cr")
+            fig_r = px.bar(
+                m_df, x="DISCOM", y="Cr", color="Metric", barmode="group",
+                title="<b>Assessment vs CA Excl. Subsidy vs Realization (₹ Cr)</b>",
+                color_discrete_map={"Assessment (₹ Cr)": "#38BDF8", "CA Excl. Subsidy (₹ Cr)": "#6366F1", "Realization (₹ Cr)": "#10B981"},
+                text_auto=".2f",
+            )
+            fig_r.update_layout(height=330, margin=dict(l=10, r=10, t=40, b=10))
+            st.plotly_chart(fig_r, use_container_width=True)
+    with vc2:
+        if not df_rev.empty:
+            fig_o = px.bar(df_rev, x="DISCOM", y="Outstanding (₹ Cr)", color="DISCOM", title="<b>Total Outstanding Dues by DISCOM (₹ Cr)</b>", text_auto=".2f")
+            fig_o.update_layout(height=330, margin=dict(l=10, r=10, t=40, b=10), showlegend=False)
+            st.plotly_chart(fig_o, use_container_width=True)
+
+with tab4:
+    vc1, vc2, vc3 = st.columns(3)
+    with vc1:
+        df_sm = cached_chart(active_parquet, pq_mtime, filters_json, "smart_meter_dist")
+        if not df_sm.empty:
+            fig_sm = px.pie(df_sm, names="Flag", values="Consumers", hole=0.5, title="<b>Smart Meter Distribution</b>", color="Flag", color_discrete_map={"YES": "#06B6D4", "NO": "#64748B"})
+            fig_sm.update_layout(height=310, margin=dict(l=10, r=10, t=40, b=10))
+            st.plotly_chart(fig_sm, use_container_width=True)
+    with vc2:
+        df_oa = cached_chart(active_parquet, pq_mtime, filters_json, "oa_dist")
+        if not df_oa.empty:
+            fig_oa = px.pie(df_oa, names="Flag", values="Consumers", hole=0.5, title="<b>Open Access Config Distribution</b>", color="Flag", color_discrete_map={"YES": "#8B5CF6", "NO": "#94A3B8"})
+            fig_oa.update_layout(height=310, margin=dict(l=10, r=10, t=40, b=10))
+            st.plotly_chart(fig_oa, use_container_width=True)
+    with vc3:
+        df_cyc = cached_chart(active_parquet, pq_mtime, filters_json, "bill_cyc_dist")
+        if not df_cyc.empty:
+            fig_cy = px.bar(df_cyc, x="Cycle", y="Consumers", color="Cycle", title="<b>Top Billing Cycles (BILL_CYC_CD)</b>", text_auto=True)
+            fig_cy.update_layout(height=310, margin=dict(l=10, r=10, t=40, b=10), showlegend=False)
+            st.plotly_chart(fig_cy, use_container_width=True)
+
+with tab5:
+    def _render_breakdown_table(dim_col: str, title: str, limit: int = 30, max_h: int = 320):
+        st.markdown(f"**{title}**")
+        bdf = cached_breakdown(active_parquet, pq_mtime, filters_json, dim_col, limit=limit)
+        if bdf.empty:
+            st.caption("No data for current filter scope.")
+            return
+        rows_h = []
+        for rec in bdf.to_dict(orient="records"):
+            dval = str(rec["Dimension"])
+            ov = {dim_col: [dval]}
+            stem = f"{dim_col}_{dval}"
+            tot_c = int(rec["Total Consumers"])
+            bil_c = int(rec["Billed Consumers"])
+            pay_c = int(rec["Paying Consumers"])
+            ca_c = int(rec["_ca_cnt"])
+            out_c = int(rec["_out_cnt"])
+            u_all, _ = make_download_url(export_state, active_parquet, active_filters, "all", tot_c, stem, overrides=ov)
+            u_bil, _ = make_download_url(export_state, active_parquet, active_filters, "billed", bil_c, stem, overrides=ov)
+            u_pay, _ = make_download_url(export_state, active_parquet, active_filters, "paid", pay_c, stem, overrides=ov)
+            u_ca, _ = make_download_url(export_state, active_parquet, active_filters, "ca", ca_c, stem, overrides=ov)
+            u_out, _ = make_download_url(export_state, active_parquet, active_filters, "outstanding", out_c, stem, overrides=ov)
+            rows_h.append(f"""
             <tr>
-                <td>{make_cell_link(f"<b>{val}</b>", r_m_link, r_m_fname)}</td>
-                <td class="num">{make_cell_link(format_in(m_cnt), r_m_link, r_m_fname, is_numeric=True)}</td>
-                <td class="num">{make_cell_link(format_in(p_cnt), r_p_link, r_p_fname, is_numeric=True)}</td>
-                <td class="num">{make_cell_link(f"{comp:.1f}%", r_p_link, r_p_fname, is_numeric=True)}</td>
-                <td class="num">{make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", r_p_link, r_p_fname, is_numeric=True, custom_style="color:#059669 !important;")}</td>
-                <td class="num">{make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", r_c_link, r_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")}</td>
-                <td class="num">{make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", r_o_link, r_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")}</td>
+                <td>{cell_link(html.escape(dval), u_all)}</td>
+                <td class="num">{cell_link(format_in(tot_c), u_all, is_numeric=True)}</td>
+                <td class="num">{cell_link(format_in(bil_c), u_bil, is_numeric=True)}</td>
+                <td class="num">{cell_link(f"{rec['Billing %']:.1f}%", u_bil, is_numeric=True)}</td>
+                <td class="num">{cell_link(format_in(rec['Sold Units (MU)'], 2), u_all, is_numeric=True)}</td>
+                <td class="num">{cell_link(f"₹ {format_in(rec['Assessment (₹ Cr)'], 2)} Cr", u_ca, is_numeric=True)}</td>
+                <td class="num">{cell_link(f"₹ {format_in(rec['Realization (₹ Cr)'], 2)} Cr", u_pay, is_numeric=True)}</td>
+                <td class="num">{cell_link(f"₹ {format_in(rec['Outstanding Dues (₹ Cr)'], 2)} Cr", u_out, is_numeric=True)}</td>
             </tr>
             """)
-        gt_html = f"""
+        gt_h = f"""
         <tr class="grand-total-row">
-            <td>{make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
-            <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
+            <td>{cell_link('GRAND TOTAL', kpi_url_all, 'grand_total')}</td>
+            <td class="num">{cell_link(format_in(kpi['total_consumers']), kpi_url_all, 'grand_total')}</td>
+            <td class="num">{cell_link(format_in(kpi['billed_consumers']), kpi_url_billed, 'grand_total')}</td>
+            <td class="num">{cell_link(f"{kpi['billing_ratio']:.1f}%", kpi_url_billed, 'grand_total')}</td>
+            <td class="num">{cell_link(format_in(kpi['sold_units_mu'], 2), kpi_url_all, 'grand_total')}</td>
+            <td class="num">{cell_link(f"₹ {format_in(kpi['current_assessment']/1e7, 2)} Cr", kpi_url_ca, 'grand_total')}</td>
+            <td class="num">{cell_link(f"₹ {format_in(kpi['payment_amount']/1e7, 2)} Cr", kpi_url_paid, 'grand_total')}</td>
+            <td class="num">{cell_link(f"₹ {format_in(kpi['total_outstanding']/1e7, 2)} Cr", kpi_url_out, 'grand_total')}</td>
         </tr>
         """
         render_html(f"""
-        <div class="table-container" style="max-height: {max_h}px;">
+        <div class="table-container" style="max-height:{max_h}px;">
             <table class="custom-table">
                 <thead>
                     <tr>
-                        <th>{col_label}</th>
-                        <th class="num">Matching</th>
-                        <th class="num">Paying</th>
-                        <th class="num">Comp %</th>
-                        <th class="num">Paid (₹ Cr)</th>
-                        <th class="num">CA (₹ Cr)</th>
-                        <th class="num">Outst (₹ Cr)</th>
+                        <th>Value</th><th class="num">Total</th><th class="num">Billed</th><th class="num">Billing %</th>
+                        <th class="num">MU</th><th class="num">CA (₹ Cr)</th><th class="num">Paid (₹ Cr)</th><th class="num">Outst (₹ Cr)</th>
                     </tr>
                 </thead>
-                <tbody>
-                    {"".join(rows_html)}
-                    {gt_html}
-                </tbody>
+                <tbody>{"".join(rows_h)}{gt_h}</tbody>
             </table>
         </div>
         """)
 
-    f_col1, f_col2 = st.columns(2)
-    with f_col1:
-        _render_dim_breakdown("bill_cyc_cd", "Billing Cycle (BILL_CYC_CD):", "BILL_CYC_CD", max_h=340)
-        _render_dim_breakdown("ca_rule_valid", "Current Assessment Rule (0 ≤ CA ≤ LOAD_KW × ₹10,000):", "CA Rule Valid")
-        _render_dim_breakdown("billed_flag", "Billed Flag (LAST_BILL_DATE in Master Month/Year):", "Billed Flag")
-    with f_col2:
-        _render_dim_breakdown("inf_bill", "Infructuous Bill Flag (INF_BILL):", "INF_BILL", max_h=340)
-        _render_dim_breakdown("smart_meter_flag", "Smart Meter Flag (CMPRESYS_CODE contains 'MD'):", "Smart Meter")
-        _render_dim_breakdown("oa_config_flag", "OA Config Flag (MTR_CONFIG_TY_CD contains 'OA'):", "OA Config")
+    t5_l, t5_r = st.columns(2)
+    with t5_l:
+        _render_breakdown_table("LOAD_RANGE", "⚡ Load Range Breakdown")
+        _render_breakdown_table("BILL_CYC_CD", "🔄 Billing Cycle (BILL_CYC_CD) Breakdown", limit=40)
+        _render_breakdown_table("CA_RULE_VALID", "📏 CA Rule Valid (0 ≤ CA ≤ LOAD_KW × ₹10k/Mo)")
+        _render_breakdown_table("BILLED_FLAG", "🗓️ Billed Flag Breakdown")
+        _render_breakdown_table("TARIFF_CATEGORY", "🏷️ Tariff Category Breakdown")
+    with t5_r:
+        _render_breakdown_table("CON_STATUS", "🔌 Connection Status (CON_STATUS)")
+        _render_breakdown_table("SUPPLY_TYPE", "🏭 Top Supply Types (Top 30)", limit=30)
+        _render_breakdown_table("INF_BILL", "⚠️ Infructuous Bill (INF_BILL)")
+        _render_breakdown_table("SMART_METER_FLAG", "📟 Smart Meter Flag (CMPRESYS_CODE contains 'MD')")
+        _render_breakdown_table("OA_CONFIG", "🔀 OA Config Flag (MTR_CONFIG_TY_CD contains 'OA')")
 
-# ----------------- TAB 4: EXTRACTION CRITERIA & METHODOLOGY -----------------
-with tab4:
-    st.subheader("Operational, Regulatory & Analytical Specifications")
-    active_master_label = st.session_state.get("master_data_dir") or run_meta.get("master_data_dir") or "user-selected master data folder"
-    st.markdown(f"This platform rigorously evaluates the complete **{billing_badge}** UPPCL master billing registers (`{active_master_label}`):")
-    st.markdown(r"""
-    ### 1. Extraction Criteria
-    1. **Operational Status (`OPR_FLG == 'Y'`):**
-       - Captures energized and active electrical connections across all 5 DISCOMs.
-    2. **Converted Contracted Load (`LOAD >= 5 KW`):**
-       - Applies `CEIL` to raw `LOAD`, multiplies by unit factor (`KW × 1.0`, `KVA × 0.9`, `BHP × 0.746`), and applies `CEIL` again (no conventional rounding).
-       - Excludes zero, negative, missing-unit, or invalid loads (`Unknown/Invalid`).
-       - All billing cycles (`MRI`, `HV`, `SBM`, `QB01`, `MD01`, `MD03`, etc.) are retained during extraction.
+# ----------------- PAGINATED CONSUMER DRILLDOWN TABLE (STRICT 1:1 PARITY) -----------------
+st.markdown("---")
+all_user_cols = cached_columns(active_parquet, pq_mtime)
+d1, d2, d3 = st.columns([3.0, 2.0, 1.4])
+with d1:
+    search_term = st.text_input(
+        "Search consumers",
+        placeholder="🔍 Search ACCT_ID, Name, Division, Serial No, Meter Badge, SCNO, KNO...",
+        label_visibility="collapsed",
+    ).strip()
+with d2:
+    preset_name = st.selectbox(
+        "Column Preset",
+        options=list(COLUMN_PRESETS.keys()) + ["All Available Columns"],
+        index=0,
+        label_visibility="collapsed",
+    )
+with d3:
+    page_size = st.selectbox("Page Size", [25, 50, 100, 250, 500, 1000], index=1, label_visibility="collapsed")
 
-    ### 2. Interactive Contextual Filters (13 Omnidirectional Checkboxes)
-    - **Administrative Hierarchy:** `DISCOM`, `Zone`, `Circle`, `Division`
-    - **Load Range:** `5-9 KW`, `10-24 KW`, `25-50 KW`, `Above 50 KW`
-    - **Supply Type (`SUPPLY_TYPE`)** & **Connection Status (`CON_STATUS`)**
-    - **Billing Cycle (`BILL_CYC_CD`)** — moved from extraction criterion to interactive filter
-    - **Infructuous Bill Flag (`INF_BILL`)** — interactive filter
-    - **Current Assessment Rule (`YES` / `NO`):** `0 <= CURRENT_ASSESSMENT <= LOAD_KW × ₹10,000/Month`
-    - **Smart Meter Flag (`YES` / `NO`):** `YES` if `CMPRESYS_CODE` contains `MD` (case-insensitive)
-    - **Billed Flag (`Billed` / `Unbilled`):** `Billed` if `LAST_BILL_DATE` falls within Master Month & Year
-    - **OA Config Flag (`YES` / `NO`):** `YES` if `MTR_CONFIG_TY_CD` contains `OA` (case-insensitive)
+sel_cols = all_user_cols if preset_name == "All Available Columns" else [c for c in COLUMN_PRESETS[preset_name] if c in all_user_cols]
+preview_df, total_matching_rows = query_consumer_page(
+    active_parquet,
+    filters=active_filters,
+    cohort=curr_cohort,
+    search_term=search_term,
+    columns=sel_cols,
+    offset=0,
+    limit=1,
+)
+total_pages = max(1, math.ceil(total_matching_rows / page_size))
 
-    ### 3. Additional Derived Columns (in Superset Consumer Dossiers)
-    - **Paid Flag:** `Paid` if `TOTAL_PAY_AMT > 0`, else `Unpaid`.
-    - **Tariff Category:** Precedence-ordered mapping from `SUPPLY_TYPE` (`LMV-10`, `LMV-11`, `LMV-1`..`LMV-9`, `HV-1`..`HV-4`, `Unknown`).
-    - **Converted Load (KW)** & **Load Range** from `LOAD` and `LOAD_UNIT`.
+h_left, h_right = st.columns([4, 2])
+with h_left:
+    render_html(
+        f"<div style='font-size:1.1rem;font-weight:800;color:#0F172A;'>📋 Detailed Consumer Records (Strict 1:1 Parity) "
+        f"<span style='font-size:0.84rem;color:#0284C7;margin-left:8px;'>Cohort: <b>{html.escape(curr_cohort.upper())}</b></span></div>"
+    )
+with h_right:
+    render_html(
+        f"<div style='text-align:right;font-size:0.88rem;font-weight:700;color:#059669;'>"
+        f"✓ Exactly {format_in(total_matching_rows)} Qualifying Records</div>"
+    )
 
-    ### 4. Financial Metrics
-    - **Total Paid Realization (`TOTAL_PAY_AMT`):** Sum of all payment receipts realized during the selected billing cycle.
-    - **Current Assessment (`CURRENT_ASSESSMENT`):** Controlled interactively by `INF_BILL` and `CA Rule (YES/NO)` filters.
-    - **Total Cumulative Outstanding (`TOTAL_OUTSTANDING`):** Net cumulative ledger dues and arrears owed by consumers.
+pg_c1, pg_c2, pg_c3 = st.columns([2, 2.5, 2])
+with pg_c2:
+    page_num = st.number_input(f"Page (1 to {format_in(total_pages)})", min_value=1, max_value=total_pages, value=1, step=1)
+offset = (page_num - 1) * page_size
+page_df, _ = query_consumer_page(
+    active_parquet,
+    filters=active_filters,
+    cohort=curr_cohort,
+    search_term=search_term,
+    columns=sel_cols,
+    offset=offset,
+    limit=page_size,
+)
+st.dataframe(page_df, use_container_width=True, hide_index=True)
+start_lbl = offset + 1 if total_matching_rows > 0 else 0
+end_lbl = min(offset + page_size, total_matching_rows)
+st.caption(f"Showing rows {format_in(start_lbl)} to {format_in(end_lbl)} of {format_in(total_matching_rows)} qualifying records ({len(sel_cols)} columns displayed).")
 
-    ### 5. Administrative Mapping & Superset Consumer Dossiers
-    - Administrative hierarchy mapped using authoritative reference `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx` (`Major Divisions` sheet).
-    - Each division dossier contains the raw master billing columns prepended with 16 administrative and derived columns (totaling 170 columns for standard 154-column raw registers).
-    """)
+# ----------------- EXPORT EXACT FILTERED RECORDS -----------------
+exp_mode = st.radio(
+    "Export Column Scope:",
+    options=[
+        f"All Available Columns ({len(all_user_cols)} Columns)",
+        f"Active View Preset Only ({len(sel_cols)} Columns)",
+    ],
+    index=0,
+    horizontal=True,
+)
+exp_cols = None if exp_mode.startswith("All Available") else sel_cols
+n_exp_cols = len(all_user_cols) if exp_cols is None else len(exp_cols)
+
+ex1, ex2, ex3 = st.columns(3)
+with ex1:
+    csv_url, csv_fname = make_download_url(
+        export_state, active_parquet, active_filters, curr_cohort,
+        total_matching_rows, f"MRI_Records_{scope_stem}",
+        search_term=search_term, columns=exp_cols, force_gz=False,
+    )
+    render_html(f'<a class="dl-pill-link" href="{csv_url}">⬇️ Stream Exact CSV ({format_in(total_matching_rows)} Rows • {n_exp_cols} Cols)</a>')
+with ex2:
+    gz_url, gz_fname = make_download_url(
+        export_state, active_parquet, active_filters, curr_cohort,
+        total_matching_rows, f"MRI_Records_{scope_stem}",
+        search_term=search_term, columns=exp_cols, force_gz=True,
+    )
+    render_html(f'<a class="dl-pill-link" href="{gz_url}" style="background:linear-gradient(90deg,#059669 0%,#047857 100%);">⬇️ Stream Exact CSV.GZ ({format_in(total_matching_rows)} Rows)</a>')
+with ex3:
+    if total_matching_rows == 0:
+        st.button("📥 Excel (.xlsx) — 0 Rows", disabled=True, use_container_width=True)
+    elif total_matching_rows > EXCEL_MAX_ROWS:
+        st.caption(f"⚠️ {format_in(total_matching_rows)} rows exceeds Excel's 10,48,575-row limit. Use CSV or CSV.GZ.")
+    elif st.button(f"📥 Prepare Excel (.xlsx) [{format_in(total_matching_rows)} Rows]", use_container_width=True):
+        with st.spinner("Generating styled Excel workbook via DuckDB..."):
+            x_df, _ = query_consumer_page(
+                active_parquet, filters=active_filters, cohort=curr_cohort,
+                search_term=search_term, columns=exp_cols, offset=0, limit=EXCEL_MAX_ROWS,
+            )
+            x_bytes = generate_excel_export(x_df, sheet_title="Consumer Details")
+        st.download_button(
+            f"💾 Save Excel ({format_in(len(x_df))} Rows)",
+            data=x_bytes,
+            file_name=f"MRI_Records_{curr_cohort}_{meta.get('billing_period_code', 'period')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )

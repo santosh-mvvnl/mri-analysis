@@ -48,6 +48,8 @@ Desktop.ini
 $RECYCLE.BIN/
 *.log
 
-# Heavy consumer dossier archives (generated locally by pipeline)
+# Heavy consumer dossier archives & local DuckDB Parquet caches
 output/consumer_dossiers/
 static/
+data_cache/
+mri_output/

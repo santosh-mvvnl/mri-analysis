@@ -1,80 +1,83 @@
-# UPPCL Master Billing Analysis System
+# UPPCL Master Billing MRI Analysis System (DuckDB Powered)
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![DuckDB](https://img.shields.io/badge/DuckDB-Vectorized%20SQL-yellow.svg)](https://duckdb.org/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-Dashboard-red.svg)](https://streamlit.io/)
 [![License](https://img.shields.io/badge/Data%20Policy-Pure%20Authentic%20Portal%20Data-brightgreen.svg)]()
 
-## 📌 Project Overview
-This repository provides automated data extraction, administrative hierarchy mapping, derived column transformations, and interactive multi-dimensional analytics for monthly master billing registers across Uttar Pradesh electricity distribution companies (**DVVNL**, **KESCO**, **MVVNL**, **PuVVNL**, and **PVVNL**).
-
-It extracts all active operational connections with converted contracted load $\ge 5$ kW across **all billing cycles** (joined with `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx`) and exposes `BILL_CYC_CD` and derived operational flags as interactive contextual filters.
-
-### Core Extraction Criteria
-- **`OPR_FLG == 'Y'`**: Active, operational power connections.
-- **`LOAD >= 5 KW`**: Converted sanctioned load using `CEIL` on raw `LOAD`, unit factor (`KW × 1.0`, `KVA × 0.9`, `BHP × 0.746`), and `CEIL` on the converted result (no conventional rounding).
-
-### Interactive Contextual Filters (13 Omnidirectional Checkboxes)
-- **Administrative Hierarchy**: `DISCOM`, `Zone`, `Circle`, `Division`
-- **Load Range**: `5-9 KW`, `10-24 KW`, `25-50 KW`, `Above 50 KW`
-- **Supply Type (`SUPPLY_TYPE`)** & **Connection Status (`CON_STATUS`)**
-- **Billing Cycle (`BILL_CYC_CD`)** — excluded from hard extraction criteria and used as a filter
-- **Infructuous Bill Flag (`INF_BILL`)**
-- **Current Assessment Rule (`YES` / `NO`)**: `0 <= CURRENT_ASSESSMENT <= LOAD_KW × ₹10,000/Month`
-- **Smart Meter Flag (`YES` / `NO`)**: `YES` if `CMPRESYS_CODE` contains `MD` (case-insensitive)
-- **Billed Flag (`Billed` / `Unbilled`)**: `Billed` if `LAST_BILL_DATE` falls within the selected Master Month & Year
-- **OA Config Flag (`YES` / `NO`)**: `YES` if `MTR_CONFIG_TY_CD` contains `OA` (case-insensitive)
-
-### Derived Columns & Superset Dossiers
-- **Paid Flag**: `Paid` if `TOTAL_PAY_AMT > 0`, else `Unpaid`.
-- **Tariff Category**: Precedence-ordered mapping (`LMV-10`, `LMV-11`, `LMV-1`..`LMV-9`, `HV-1`..`HV-4`, `Unknown`).
-- **Administrative Hierarchy**: Mapped to Zone, Circle, Division, and District via `Major Divisions`.
-- **Superset Consumer Dossiers**: Raw 154 columns + 16 administrative & derived columns (170 columns total) partitioned per division for audit download.
+High-performance executive analytics dashboard and standalone command-line engine powered by **DuckDB + ZSTD Parquet** for UPPCL monthly master billing registers across **DVVNL**, **KESCO**, **MVVNL**, **PuVVNL**, and **PVVNL**.
 
 ---
 
-## 📊 Prior Baseline Summary (September 2026 — Legacy MRI & HV Only Extract)
-> Re-run `mri_discom_analyzer.py` to regenerate summaries and dossiers across all billing cycles with the updated criteria and derived filter columns.
+## ⚡ Key Features
 
-| DISCOM | Total Files | Records Scanned | Matching Consumers (`LOAD >= 5`, `OPR=Y`, MRI/HV) | Paying Consumers (`PAY > 0`) | Payment Ratio | Total Paid Amount (₹ Cr) | Current Assessment (₹ Cr) *(Normal Bills `INF_BILL == 'N'`, `≤ 10k/kW`)* | Total Outstanding (₹ Cr) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DVVNL** | 114 | 8,692,421 | 108,805 | 75,815 | 69.7% | ₹ 418.46 Cr | ₹ 482.37 Cr | ₹ 7,004.27 Cr |
-| **KESCO** | 20 | 1,109,208 | 41,055 | 30,853 | 75.1% | ₹ 119.47 Cr | ₹ 114.48 Cr | ₹ 2,397.75 Cr |
-| **MVVNL** | 169 | 12,687,766 | 215,848 | 151,014 | 70.0% | ₹ 479.30 Cr | ₹ 495.49 Cr | ₹ 4,582.45 Cr |
-| **PuVVNL** | 144 | 13,949,898 | 151,722 | 108,843 | 71.7% | ₹ 380.03 Cr | ₹ 401.73 Cr | ₹ 6,434.19 Cr |
-| **PVVNL** | 168 | 10,174,482 | 377,697 | 285,085 | 75.5% | ₹ 1,081.88 Cr | ₹ 1,129.52 Cr | ₹ 4,416.47 Cr |
-| **GRAND TOTAL** | **615** | **46,613,775** | **895,127** | **651,610** | **72.8%** | **₹ 2,479.14 Cr** | **₹ 2,623.58 Cr** | **₹ 24,835.13 Cr** |
+1. **Standalone Single-File DuckDB Engine (`mri_analysis.py`):**
+   - Zero internal `.py` dependencies — import it in Python **or** copy it anywhere and run directly from `cmd`.
+   - Extracts `OPR_FLG == 'Y'` and CEIL-converted `LOAD_KW >= 5` across **all billing cycles** into a compact ZSTD Parquet cache (`data_cache/<MMYYYY>_mri_dataset.parquet`).
+   - Vectorized DuckDB derivation (no hardcoded dates) for:
+     - `DISCOM_ACCT_ID` (global statewide unique composite key)
+     - `BILLED_FLAG` (`Billed` / `Unbilled` from `LAST_BILL_DATE` vs Master Month & Year)
+     - `PAID_FLAG` (`Paid` / `Unpaid` from `TOTAL_PAY_AMT > 0`)
+     - `TARIFF_CATEGORY` (`LMV-10`, `LMV-11`, `LMV-1`..`LMV-9`, `HV-1`..`HV-4`, `Unknown`)
+     - `OA_CONFIG` (`YES` / `NO` if `MTR_CONFIG_TY_CD` contains `OA`)
+     - `SMART_METER_FLAG` (`YES` / `NO` if `CMPRESYS_CODE` contains `MD`)
+     - `LOAD_KW` & `LOAD_RANGE` (`CEIL` raw `LOAD` → `KW×1.0`, `KVA×0.9`, `BHP×0.746` → `CEIL`)
+     - `CA_RULE_VALID` (`YES` / `NO` for `0 <= CURRENT_ASSESSMENT <= LOAD_KW × ₹10,000/Month`)
+2. **All 24 Omnidirectional Excel AutoFilter Dropdowns (DuckDB SQL Pushdown):**
+   - **Band 1 — Administrative Hierarchy (1–4):** `DISCOM`, `Zone`, `Circle`, `Division`
+   - **Band 2 — Operational, Billing & Rule Flags (5–12):** `OPR_FLAG`, `Tariff Category`, `Billed Flag`, `Paid Flag`, `OA Config`, `Smart Meter Flag`, `Load Range`, `CA Rule`
+   - **Band 3 — Metering, Reading & Connection Profile (13–24):** `SUPPLY_TYPE`, `CONNECTION_TYPE`, `CON_STATUS`, `BILL_CYC_CD`, `MTR_TYPE_CD`, `MTR_CONFIG_TY_CD`, `MTR_MAKE`, `MR_SOURCE_CD`, `METER_READ_REMARK`, `BILL_BASIS`, `INF_BILL`, `PRESYS_CD` (`CMPRESYS_CODE`)
+3. **8 Executive KPI Cards & Subtotaled Summary Table (1:1 Hyperlinks on EVERY Value):**
+   - `Total Consumers`, `Billed Consumers`, `Unbilled Consumers`, `Billing %`, `Sold Units (MU / kWh)`, `Current Assessment (₹ Cr)`, `CA Excl. Subsidy (₹ Cr)`, `Paying Consumers`, `Realization (₹ Cr)`, and `Outstanding Dues (₹ Cr)`.
+   - Summarizes dynamically to `DISCOM`, `Zone`, `Circle`, or `Division` with optional hierarchical subtotals and Grand Total.
+   - **Every single cell** streams the exact 1:1 matching consumer list directly via DuckDB over an embedded `127.0.0.1` export server.
+4. **5 Interactive Tabs + Paginated Consumer Drilldown:**
+   - `Billing Performance`, `Energy Consumption Analysis`, `Revenue & Realization Assessment`, `Smart Metering & Open Access`, and `Breakdown Tables (1:1 Links)`.
+   - Searchable, paginated consumer records table with column presets (`Standard Executive View`, `Billing & Financial`, `Technical & Metering`, `All Available Columns`) and `.csv` / `.csv.gz` / styled `.xlsx` exports.
 
 ---
 
-## 🚀 Quick Start Guide
+## 🚀 Quick Start
 
 ### 1. Launch Interactive Dashboard
-Double-click:
 ```powershell
 run_dashboard.bat
 ```
-Or run:
+Or:
 ```powershell
 python -m streamlit run dashboard.py
 ```
 
-### 2. Dashboard Features
-- **Omnidirectional Excel AutoFilter Dropdowns**: 13 multi-select checkbox filters with search box, `(Select All)`, `(Select All Search Results)`, and `Add current selection to filter`.
-- **Dynamic Grand Totals**: Explicit Grand Total rows across all summary, division, load range, billing cycle, and derived flag tables.
-- **Superset Consumer Dossiers**: Select any division to instantly download the complete 170-column CSV dossier (154 raw + 16 administrative/derived columns).
-- **Enhanced Readability**: Indian comma-grouped counts and currency (`en-IN` convention), dual currency display, and high-contrast typography.
-
-### 3. Re-run Multi-Core Extraction
+### 2. Standalone CLI Usage (`mri_analysis.py` — Zero Dependent Files Needed)
 ```powershell
-python mri_discom_analyzer.py
+# Extract raw master folder -> Parquet + export DISCOM summary (.xlsx & .csv)
+python mri_analysis.py --input-dir "D:\Master Data\112026" --level discom --export-summary
+
+# Query cached Parquet with multiple filters and export exact matching consumer list
+python mri_analysis.py --parquet "data_cache\112026_mri_dataset.parquet" `
+  --filter DISCOM=PVVNL --filter BILL_CYC_CD=MRI,HV --filter CA_RULE_VALID=YES `
+  --cohort billed --level division --subtotals --export-summary --export-list --format csv
+
+# Fast bootstrap Parquet from an existing consolidated dossier CSV.GZ
+python mri_analysis.py --bootstrap-csv "output\consumer_dossiers\ALL_UP_matching.csv.gz" `
+  --month 11 --year 2026 --level discom --export-summary
+
+# Interactive folder picker (if no source flags provided)
+python mri_analysis.py
 ```
-This updates:
-- `output/discom_summary_092026.csv`
-- `output/division_summary_092026.csv`
-- `output/mri_hv_granular_092026.csv`
-- `output/consumer_dossiers/<div_code>_consumers.csv.gz`
+
+---
+
+## 📁 Project Structure
+- `mri_analysis.py` — Standalone DuckDB extraction, transformation, summary, export engine & CLI
+- `dashboard.py` — Interactive Streamlit executive dashboard powered by `mri_analysis.py`
+- `mri_discom_analyzer.py` — Legacy multiprocessing CSV analyzer (kept for backward compatibility)
+- `requirements.txt` — Python package dependencies
+- `run_dashboard.bat` — Windows launcher
+- `data_cache/` — Local ZSTD Parquet caches (git-ignored)
+- `mri_output/` — Default CLI export output folder (git-ignored)
 
 ---
 
 ## 🔒 Zero Synthetic Data Policy
-All metrics strictly reflect authentic master billing data from Uttar Pradesh distribution utilities joined with authoritative division mapping. Zero synthetic data generated.
+All metrics strictly reflect authentic master billing data joined with authoritative division mapping (`D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx`). Blank source attributes render as `"-"`, with zero placeholder or formula-invented values.
