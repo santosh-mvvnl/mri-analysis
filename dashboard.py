@@ -539,13 +539,11 @@ def cached_columns(parquet_path: str, mtime: float) -> List[str]:
 
 # ----------------- SESSION STATE -----------------
 if "folder_path" not in st.session_state:
-    st.session_state.folder_path = r"D:\Master Data\112026"
+    st.session_state.folder_path = ""
 if "active_parquet" not in st.session_state:
-    caches = list_cached_parquets(DEFAULT_CACHE_DIR)
-    st.session_state.active_parquet = caches[0]["parquet_path"] if caches else ""
+    st.session_state.active_parquet = ""
 if "active_meta" not in st.session_state:
-    caches = list_cached_parquets(DEFAULT_CACHE_DIR)
-    st.session_state.active_meta = caches[0] if caches else {}
+    st.session_state.active_meta = {}
 if "drilldown_cohort" not in st.session_state:
     st.session_state.drilldown_cohort = "all"
 if "user_choices" not in st.session_state:
@@ -557,7 +555,10 @@ if "last_searches" not in st.session_state:
 
 # ----------------- HEADER BANNER -----------------
 meta = st.session_state.active_meta or {}
-period_badge = meta.get("billing_month_label") or parse_folder_period(st.session_state.folder_path)["display"]
+period_badge = (
+    meta.get("billing_month_label")
+    or (parse_folder_period(st.session_state.folder_path)["display"] if st.session_state.folder_path else "Select Master Data")
+)
 
 render_html(f"""
 <div class="header-banner">
@@ -575,7 +576,7 @@ with p1:
     folder_in = st.text_input(
         "Master Data Folder Path",
         value=st.session_state.folder_path,
-        placeholder=r"e.g. D:\Master Data\112026",
+        placeholder="Select or paste Master Data folder path...",
         label_visibility="collapsed",
     )
     if folder_in != st.session_state.folder_path:
@@ -586,7 +587,7 @@ with p2:
         if chosen:
             st.session_state.folder_path = chosen
             st.rerun()
-p_info = parse_folder_period(st.session_state.folder_path)
+p_info = parse_folder_period(st.session_state.folder_path) if st.session_state.folder_path else {"display": "Not Selected"}
 with p3:
     render_html(f"""
     <div style="background:#0F172A;border:1px solid #334155;border-radius:8px;padding:7px 12px;height:38px;display:flex;align-items:center;justify-content:space-between;">
@@ -684,12 +685,45 @@ if btn_load or btn_refresh:
             pbar.empty()
             msg.empty()
 
-# Require active Parquet cache
+# Require explicit Master Data selection before loading dashboard analytics
 active_parquet = st.session_state.active_parquet
 if not active_parquet or not os.path.exists(active_parquet):
-    st.warning("⚠️ No DuckDB Parquet cache loaded yet. Click **'🚀 Load / Extract'** above or bootstrap from the existing `ALL_UP_matching.csv.gz` dossier below.")
+    st.info("👆 **Please select your Master Data source** to begin analysis (no dataset is auto-loaded on startup).")
+    sel_c1, sel_c2 = st.columns(2)
+    with sel_c1:
+        st.markdown("##### 📂 Option 1: Select Master Data Folder (`.csv.gz` registers)")
+        st.caption("Click **Browse** above to pick a folder via Windows Explorer, or paste the folder path, then click **🚀 Load / Extract**.")
+        if st.button("📂 Browse Master Data Folder", key="welcome_browse_btn", use_container_width=True):
+            chosen_w = browse_for_folder(st.session_state.folder_path)
+            if chosen_w:
+                st.session_state.folder_path = chosen_w
+                st.rerun()
+    with sel_c2:
+        st.markdown("##### ⚡ Option 2: Open an Existing DuckDB Parquet Cache")
+        welcome_caches = list_cached_parquets(DEFAULT_CACHE_DIR)
+        if welcome_caches:
+            wc_labels = {
+                c["parquet_path"]: f"{c.get('billing_month_label', os.path.basename(c['parquet_path']))} ({format_in(c.get('row_count', 0))} rows, {c.get('parquet_size_mb', 0)} MB)"
+                for c in welcome_caches
+            }
+            wc_paths = list(wc_labels.keys())
+            picked_wc = st.selectbox(
+                "Available Cached Datasets:",
+                options=wc_paths,
+                format_func=lambda p: wc_labels[p],
+                key="welcome_cache_select",
+            )
+            if st.button("⚡ Open Selected Master Dataset", key="welcome_open_cache_btn", type="primary", use_container_width=True):
+                st.session_state.active_parquet = picked_wc
+                st.session_state.active_meta = next(c for c in welcome_caches if c["parquet_path"] == picked_wc)
+                st.session_state.user_choices = {}
+                st.rerun()
+        else:
+            st.caption("No cached Parquet datasets found yet in `data_cache/`.")
     if os.path.exists(BOOTSTRAP_DOSSIER):
-        if st.button("⚡ Build Parquet Cache Now from Existing November 2026 Dossier", type="primary"):
+        st.markdown("---")
+        st.markdown("##### 🚀 Option 3: Bootstrap from Existing Consolidated Dossier")
+        if st.button("⚡ Build Parquet Cache from Existing ALL_UP_matching.csv.gz", key="welcome_bootstrap_btn"):
             pbar = st.progress(0.0)
             msg = st.empty()
             pq, m_out = build_parquet_from_dossier_csv(

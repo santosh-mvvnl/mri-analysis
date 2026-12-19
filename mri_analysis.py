@@ -2053,19 +2053,54 @@ def export_list_to_file(
 
 
 # ----------------- STANDALONE CMD INTERFACE -----------------
-def _choose_folder_dialog() -> str:
+def _choose_folder_dialog(initial_dir: str = "") -> str:
     try:
         import tkinter as tk
         from tkinter import filedialog
+        start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.getcwd()
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
         root.update()
-        chosen = filedialog.askdirectory(title="Select Master Data Folder", initialdir=os.getcwd()) or ""
+        chosen = filedialog.askdirectory(title="Select Master Data Folder", initialdir=start_dir) or ""
         root.destroy()
         return os.path.normpath(chosen) if chosen else ""
     except Exception:
         return ""
+
+
+def _prompt_master_data_source() -> Tuple[str, str]:
+    """
+    Interactively prompts the user to select Master Data:
+    returns ("dir", folder_path) or ("parquet", parquet_path), or ("", "") if cancelled.
+    Opens native Windows Folder Picker first, then falls back cleanly to a console retry loop
+    accepting either a Master Data folder (.csv.gz registers) or a .parquet file path.
+    """
+    print("Waiting for user to select the Master Data folder...")
+    chosen_dir = _choose_folder_dialog()
+    if chosen_dir and os.path.isdir(chosen_dir):
+        print(f"[Selected] Master Data folder: {chosen_dir}")
+        return "dir", chosen_dir
+
+    while True:
+        try:
+            raw = input(
+                "Enter Master Data folder path or .parquet file path (press Enter to cancel): "
+            ).strip().strip('"').strip("'")
+        except EOFError:
+            raw = ""
+
+        if not raw:
+            print("Master Data selection cancelled. Exiting.", file=sys.stderr)
+            return "", ""
+
+        norm = os.path.normpath(raw)
+        if os.path.isfile(norm) and norm.lower().endswith(".parquet"):
+            return "parquet", os.path.abspath(norm)
+        if os.path.isdir(norm):
+            return "dir", os.path.abspath(norm)
+
+        print(f"[Error] Not a valid folder or .parquet file: {norm}. Please try again.", file=sys.stderr)
 
 
 def _parse_cli_filters(raw_filters: Optional[List[str]]) -> Dict[str, List[str]]:
@@ -2144,20 +2179,26 @@ def main(argv: Optional[List[str]] = None):
     else:
         input_dir = args.input_dir.strip().strip('"').strip("'")
         if not input_dir:
-            input_dir = _choose_folder_dialog()
-        if not input_dir:
-            try:
-                input_dir = input("Enter Master Data folder path: ").strip().strip('"').strip("'")
-            except EOFError:
-                input_dir = ""
-        if not input_dir or not os.path.isdir(input_dir):
-            print(f"[Error] Valid Master Data folder not provided: {input_dir}", file=sys.stderr)
-            sys.exit(1)
-        parquet_path, meta = build_parquet_from_master_dir(
-            input_dir, cache_dir=args.cache_dir, mapping_path=args.mapping_file,
-            master_month=args.month, master_year=args.year, rate_per_kw=args.rate_per_kw,
-            force_refresh=args.rebuild_cache, progress_callback=lambda f, m: print(f"[{int(f*100):3d}%] {m}")
-        )
+            src_kind, src_val = _prompt_master_data_source()
+            if not src_kind:
+                sys.exit(0)
+            if src_kind == "parquet":
+                parquet_path = src_val
+                mp = parquet_path.replace("_mri_dataset.parquet", "_mri_metadata.json")
+                if os.path.exists(mp):
+                    meta = json.load(open(mp, "r", encoding="utf-8"))
+            else:
+                input_dir = src_val
+
+        if not parquet_path:
+            if not input_dir or not os.path.isdir(input_dir):
+                print(f"[Error] Valid Master Data folder not provided: {input_dir}", file=sys.stderr)
+                sys.exit(1)
+            parquet_path, meta = build_parquet_from_master_dir(
+                input_dir, cache_dir=args.cache_dir, mapping_path=args.mapping_file,
+                master_month=args.month, master_year=args.year, rate_per_kw=args.rate_per_kw,
+                force_refresh=args.rebuild_cache, progress_callback=lambda f, m: print(f"[{int(f*100):3d}%] {m}")
+            )
 
     filters = _parse_cli_filters(args.filter)
     level_col = LEVEL_ALIAS[args.level]
