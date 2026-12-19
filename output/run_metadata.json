@@ -1,0 +1,13 @@
+{
+  "master_data_dir": "D:\\Master Data\\112026",
+  "billing_month_label": "November 2026",
+  "billing_period_code": "112026",
+  "processed_at": "2026-12-19 16:20:17",
+  "files_processed": 615,
+  "total_records_scanned": 46827358,
+  "matching_consumers": 2709143,
+  "paying_consumers": 1139989,
+  "total_paid_cr": 3234.31,
+  "current_assessment_cr": 8695.2,
+  "total_outstanding_cr": 35241.17
+}

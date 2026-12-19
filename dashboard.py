@@ -2,13 +2,19 @@ import os
 import re
 import sys
 import io
+import csv
 import gzip
 import json
 import base64
 import html
+import hashlib
+import threading
 import textwrap
 import subprocess
+from collections import OrderedDict
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -19,8 +25,8 @@ def render_html(raw_html: str):
     cleaned = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
     st.html(cleaned)
 
-def make_cell_link(display_text, file_url, download_filename, is_numeric=False, is_gt=False, custom_style=""):
-    """Wraps any table value into a clickable download hyperlink."""
+def make_cell_link(display_text, file_url, download_filename="", is_numeric=False, is_gt=False, custom_style=""):
+    """Wraps any table value into a clickable dynamic download hyperlink."""
     if is_gt:
         cls = "table-link-gt"
     elif is_numeric:
@@ -28,7 +34,330 @@ def make_cell_link(display_text, file_url, download_filename, is_numeric=False, 
     else:
         cls = "table-link-text"
     style_attr = f' style="{custom_style}"' if custom_style else ""
-    return f'<a class="{cls}" href="{file_url}" download="{download_filename}"{style_attr}>{display_text}</a>'
+    dl_attr = f' download="{html.escape(download_filename)}"' if (download_filename and not str(file_url).startswith("http")) else ""
+    return f'<a class="{cls}" href="{file_url}"{dl_attr}{style_attr}>{display_text}</a>'
+
+# ----------------- DYNAMIC STREAMING DOWNLOAD SERVER (STRICT 1:1 PARITY, RULE #6) -----------------
+DOSSIER_FILTER_COL_MAP = {
+    "discom": ("DISCOM_MAPPED", False),
+    "zone": ("ZONE_NAME", False),
+    "circle": ("CIRCLE_NAME", False),
+    "division_code": ("DIV_CODE_MAPPED", False),
+    "division_name": ("DIVISION_NAME", False),
+    "load_category": ("LOAD_RANGE", False),
+    "supply_type": ("SUPPLY_TYPE", True),
+    "con_status": ("CON_STATUS", True),
+    "bill_cyc_cd": ("BILL_CYC_CD_NORM", True),
+    "inf_bill": ("INF_BILL_NORM", True),
+    "ca_rule_valid": ("CA_RULE_VALID", False),
+    "smart_meter_flag": ("SMART_METER_FLAG", False),
+    "billed_flag": ("BILLED_FLAG", False),
+    "oa_config_flag": ("OA_CONFIG_FLAG", False),
+}
+
+PLAIN_CSV_MAX_ROWS = 200_000
+MAX_DOWNLOAD_TOKENS = 4000
+
+
+def _sanitize_download_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_.")
+    return cleaned or "filtered_consumers"
+
+
+def _resolve_dossier_sources(dossiers_dir: str, filters: dict, metric: str):
+    """Pick the narrowest pre-generated dossier archive(s) matching the active filter scope."""
+    for vals in filters.values():
+        if vals is not None and len(vals) == 0:
+            return []
+
+    variant = metric if metric in ("matching", "paying", "ca", "outstanding") else "matching"
+
+    def _existing(stem):
+        p = os.path.join(dossiers_dir, f"{stem}_{variant}.csv.gz")
+        if os.path.exists(p):
+            return p
+        p_fb = os.path.join(dossiers_dir, f"{stem}_matching.csv.gz")
+        return p_fb if os.path.exists(p_fb) else None
+
+    div_codes = filters.get("division_code")
+    if div_codes and len(div_codes) <= 40:
+        paths = [_existing(dc) for dc in div_codes]
+        if all(p is not None for p in paths):
+            return paths
+
+    discoms = filters.get("discom")
+    if discoms and len(discoms) == 1:
+        p = _existing(discoms[0])
+        if p:
+            return [p]
+
+    load_cats = filters.get("load_category")
+    if load_cats and len(load_cats) == 1:
+        p = _existing(load_range_slug(load_cats[0]))
+        if p:
+            return [p]
+
+    p_all = _existing("ALL_UP")
+    return [p_all] if p_all else []
+
+
+def _norm_dossier_val(raw: str, upper_norm: bool) -> str:
+    s = raw.strip()
+    if upper_norm:
+        s = s.upper()
+    return s if s else "-"
+
+
+@st.cache_resource
+def get_export_server_state(dossiers_dir: str):
+    """
+    Starts a single daemon ThreadingHTTPServer bound to 127.0.0.1 (OS-assigned free port)
+    serving O(1)-memory streaming downloads filtered strictly across all active dimensions.
+    """
+    token_store = OrderedDict()
+    store_lock = threading.Lock()
+
+    class ExportHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                payload = json.dumps({"status": "ok", "tokens": len(token_store)}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if parsed.path != "/download":
+                self.send_error(404, "Not Found")
+                return
+
+            qs = parse_qs(parsed.query)
+            token = (qs.get("t") or [""])[0]
+            with store_lock:
+                spec = token_store.get(token)
+
+            if not spec:
+                self.send_error(404, "Download link expired. Please refresh the dashboard.")
+                return
+
+            filters = spec["filters"]
+            metric = spec["metric"]
+            expected_count = spec["expected_count"]
+            filename = spec["filename"]
+            use_gzip = filename.endswith(".gz")
+
+            sources = _resolve_dossier_sources(dossiers_dir, filters, metric)
+
+            # Precompute normalized filter sets for fast inner-loop lookup
+            active_sets = {}
+            for dim_key, vals in filters.items():
+                if dim_key not in DOSSIER_FILTER_COL_MAP:
+                    continue
+                _, upper_norm = DOSSIER_FILTER_COL_MAP[dim_key]
+                active_sets[dim_key] = {_norm_dossier_val(str(v), upper_norm) for v in vals}
+
+            content_type = "application/gzip" if use_gzip else "text/csv; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            written_rows = 0
+            header_written = False
+            gz_stream = gzip.GzipFile(fileobj=self.wfile, mode="wb", compresslevel=4) if use_gzip else None
+            sink = gz_stream if use_gzip else self.wfile
+
+            try:
+                buf = io.StringIO()
+                writer = csv.writer(buf, lineterminator="\n")
+
+                def _flush_buf():
+                    data = buf.getvalue()
+                    if data:
+                        sink.write(data.encode("utf-8"))
+                        buf.seek(0)
+                        buf.truncate(0)
+
+                if not sources:
+                    fallback_hdr_path = os.path.join(dossiers_dir, "ALL_UP_matching.csv.gz")
+                    if os.path.exists(fallback_hdr_path):
+                        with gzip.open(fallback_hdr_path, "rt", encoding="utf-8", errors="ignore") as f_hdr:
+                            hdr_line = f_hdr.readline()
+                            if hdr_line:
+                                sink.write(hdr_line.encode("utf-8"))
+                                header_written = True
+                else:
+                    for src_path in sources:
+                        with gzip.open(src_path, "rt", encoding="utf-8", errors="ignore") as f_in:
+                            reader = csv.reader(f_in)
+                            header = next(reader, None)
+                            if not header:
+                                continue
+
+                            if not header_written:
+                                writer.writerow(header)
+                                header_written = True
+
+                            col_map = {col.strip().strip('"').upper(): idx for idx, col in enumerate(header)}
+                            pred_checks = []
+                            impossible = False
+                            for dim_key, allowed in active_sets.items():
+                                col_name, upper_norm = DOSSIER_FILTER_COL_MAP[dim_key]
+                                col_idx = col_map.get(col_name.upper(), -1)
+                                if col_idx == -1:
+                                    continue
+                                if not allowed:
+                                    impossible = True
+                                    break
+                                pred_checks.append((col_idx, upper_norm, allowed))
+                            if impossible:
+                                continue
+
+                            paid_idx = col_map.get("PAID_FLAG", -1)
+                            pay_amt_idx = col_map.get("TOTAL_PAY_AMT", -1)
+                            ca_idx = col_map.get("CURRENT_ASSESSMENT", -1)
+                            out_idx = col_map.get("TOTAL_OUTSTANDING", -1)
+
+                            batch_cnt = 0
+                            for row in reader:
+                                row_len = len(row)
+                                matched = True
+                                for col_idx, upper_norm, allowed in pred_checks:
+                                    raw = row[col_idx] if col_idx < row_len else ""
+                                    if _norm_dossier_val(raw, upper_norm) not in allowed:
+                                        matched = False
+                                        break
+                                if not matched:
+                                    continue
+
+                                if metric == "paying":
+                                    if paid_idx != -1 and paid_idx < row_len:
+                                        if row[paid_idx].strip() != "Paid":
+                                            continue
+                                    elif pay_amt_idx != -1 and pay_amt_idx < row_len:
+                                        try:
+                                            if float(row[pay_amt_idx].strip()) <= 0.0:
+                                                continue
+                                        except (ValueError, TypeError):
+                                            continue
+                                    else:
+                                        continue
+                                elif metric == "ca":
+                                    if ca_idx == -1 or ca_idx >= row_len:
+                                        continue
+                                    ca_s = row[ca_idx].strip()
+                                    if not ca_s:
+                                        continue
+                                    try:
+                                        float(ca_s)
+                                    except (ValueError, TypeError):
+                                        continue
+                                elif metric == "outstanding":
+                                    if out_idx == -1 or out_idx >= row_len:
+                                        continue
+                                    out_s = row[out_idx].strip()
+                                    if not out_s:
+                                        continue
+                                    try:
+                                        if float(out_s) <= 0.0:
+                                            continue
+                                    except (ValueError, TypeError):
+                                        continue
+
+                                writer.writerow(row)
+                                written_rows += 1
+                                batch_cnt += 1
+                                if batch_cnt >= 2000:
+                                    _flush_buf()
+                                    batch_cnt = 0
+
+                            _flush_buf()
+
+                _flush_buf()
+                if gz_stream is not None:
+                    gz_stream.close()
+
+                if expected_count is not None and metric in ("matching", "paying", "ca"):
+                    if written_rows != expected_count:
+                        print(
+                            f"[DOWNLOAD PARITY MISMATCH] file={filename} metric={metric} "
+                            f"expected={expected_count} written={written_rows} filters={list(filters.keys())}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"[DOWNLOAD PARITY OK] file={filename} metric={metric} rows={written_rows}",
+                            file=sys.stderr,
+                        )
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            except Exception as e:
+                print(f"[DOWNLOAD ERROR] file={filename}: {e}", file=sys.stderr)
+            finally:
+                if gz_stream is not None and not gz_stream.closed:
+                    try:
+                        gz_stream.close()
+                    except Exception:
+                        pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ExportHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True, name="mri_export_server")
+    thread.start()
+    return {"port": port, "tokens": token_store, "lock": store_lock}
+
+
+def register_download_url(export_state, filters: dict, metric: str, expected_count, filename_stem: str, overrides: dict = None) -> tuple:
+    """Registers a deterministic token for exact active filter state + row override + metric."""
+    merged = {}
+    for k, v in filters.items():
+        merged[k] = sorted({str(x) for x in v})
+    if overrides:
+        for k, v in overrides.items():
+            merged[k] = sorted({str(x) for x in v})
+
+    # If a specific division_code is selected, drop redundant division_name filter so name collisions never hide rows
+    if "division_code" in (overrides or {}):
+        merged.pop("division_name", None)
+        merged.pop("discom", None)
+        merged.pop("zone", None)
+        merged.pop("circle", None)
+
+    use_gzip = (expected_count is not None and expected_count > PLAIN_CSV_MAX_ROWS)
+    ext = "csv.gz" if use_gzip else "csv"
+    cnt_part = f"_{int(expected_count)}_consumers" if (expected_count is not None and metric in ("matching", "paying", "ca")) else ""
+    filename = f"{_sanitize_download_name(filename_stem)}_{metric}{cnt_part}.{ext}"
+
+    canonical = json.dumps(
+        {"f": merged, "m": metric, "e": int(expected_count) if expected_count is not None else None, "n": filename},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    token = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+    with export_state["lock"]:
+        tokens = export_state["tokens"]
+        if token in tokens:
+            tokens.move_to_end(token)
+        else:
+            tokens[token] = {
+                "filters": merged,
+                "metric": metric,
+                "expected_count": int(expected_count) if expected_count is not None else None,
+                "filename": filename,
+            }
+            while len(tokens) > MAX_DOWNLOAD_TOKENS:
+                tokens.popitem(last=False)
+
+    url = f"http://127.0.0.1:{export_state['port']}/download?t={token}"
+    return url, filename
 
 def format_in(val, decimals=0, prefix=""):
     """
@@ -943,35 +1272,65 @@ elif len(active_divs) == 0:
 else:
     scope_div = f"{len(active_divs)} Divisions"
 
-# Determine KPI download URLs based on active filter scope
+# ----------------- STRICT 1:1 DYNAMIC DOWNLOAD SERVER & FILTER PAYLOAD -----------------
+export_state = get_export_server_state(DOSSIERS_DIR)
+
+active_dl_filters = {}
+if len(active_discoms) < len(discom_master):
+    active_dl_filters["discom"] = active_discoms
+if len(active_zones) < len(zone_master):
+    active_dl_filters["zone"] = active_zones
+if len(active_circles) < len(circle_master):
+    active_dl_filters["circle"] = active_circles
+if len(active_divs) < len(div_master):
+    active_dl_filters["division_name"] = active_divs
+    # Narrow directly to matching DIV* files when division selection is small
+    active_dl_filters["division_code"] = sorted(df_filtered["division_code"].dropna().unique().tolist()) if not df_filtered.empty else []
+elif not df_filtered.empty:
+    _scoped_div_codes = df_filtered["division_code"].dropna().unique().tolist()
+    if 0 < len(_scoped_div_codes) <= 40:
+        active_dl_filters["division_code"] = sorted(_scoped_div_codes)
+if len(active_load_cats) < len(load_cat_master):
+    active_dl_filters["load_category"] = active_load_cats
+if len(active_supply_types) < len(supply_type_master):
+    active_dl_filters["supply_type"] = active_supply_types
+if len(active_statuses) < len(status_master):
+    active_dl_filters["con_status"] = active_statuses
+if len(active_bill_cycs) < len(bill_cyc_master):
+    active_dl_filters["bill_cyc_cd"] = active_bill_cycs
+if len(active_inf_bills) < len(inf_bill_master):
+    active_dl_filters["inf_bill"] = active_inf_bills
+if len(active_ca_rules) < len(ca_rule_master):
+    active_dl_filters["ca_rule_valid"] = active_ca_rules
+if len(active_smart_meters) < len(smart_meter_master):
+    active_dl_filters["smart_meter_flag"] = active_smart_meters
+if len(active_billed_flags) < len(billed_flag_master):
+    active_dl_filters["billed_flag"] = active_billed_flags
+if len(active_oa_configs) < len(oa_config_master):
+    active_dl_filters["oa_config_flag"] = active_oa_configs
+
+# Determine clean stem name reflecting active scope
 if len(active_divs) == 1 and not df_filtered.empty:
-    div_code_series = gran_df[gran_df["division_name"] == active_divs[0]]["division_code"]
-    kpi_slug = str(div_code_series.iloc[0]) if not div_code_series.empty else "ALL_UP"
+    kpi_slug = str(df_filtered["division_code"].iloc[0])
 elif len(active_discoms) == 1:
     kpi_slug = str(active_discoms[0])
 elif len(active_load_cats) == 1:
     kpi_slug = load_range_slug(active_load_cats[0])
+elif active_dl_filters:
+    kpi_slug = "FILTERED_SCOPE"
 else:
     kpi_slug = "ALL_UP"
 
-kpi_m_link = f"app/static/{kpi_slug}_matching.csv.gz"
-kpi_m_fname = f"{kpi_slug}_matching_{total_consumers}_consumers.csv.gz"
-kpi_p_link = f"app/static/{kpi_slug}_paying.csv.gz"
-kpi_p_fname = f"{kpi_slug}_paying_{paying_consumers}_consumers.csv.gz"
-kpi_c_link = f"app/static/{kpi_slug}_ca.csv.gz"
-kpi_c_fname = f"{kpi_slug}_ca_consumers.csv.gz"
-kpi_o_link = f"app/static/{kpi_slug}_outstanding.csv.gz"
-kpi_o_fname = f"{kpi_slug}_outstanding_consumers.csv.gz"
+kpi_m_link, kpi_m_fname = register_download_url(export_state, active_dl_filters, "matching", total_consumers, kpi_slug)
+kpi_p_link, kpi_p_fname = register_download_url(export_state, active_dl_filters, "paying", paying_consumers, kpi_slug)
+kpi_c_link, kpi_c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_consumers, kpi_slug)
+kpi_o_link, kpi_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, kpi_slug)
 
-# Statewide grand total file links for tables
-gt_m_link = "app/static/ALL_UP_matching.csv.gz"
-gt_m_fname = f"ALL_UP_matching_{total_consumers}_consumers.csv.gz"
-gt_p_link = "app/static/ALL_UP_paying.csv.gz"
-gt_p_fname = f"ALL_UP_paying_{paying_consumers}_consumers.csv.gz"
-gt_c_link = "app/static/ALL_UP_ca.csv.gz"
-gt_c_fname = "ALL_UP_ca_consumers.csv.gz"
-gt_o_link = "app/static/ALL_UP_outstanding.csv.gz"
-gt_o_fname = "ALL_UP_outstanding_consumers.csv.gz"
+# Filtered Grand Total links (strictly preserve all 13 active filters — never leak unfiltered ALL_UP!)
+gt_m_link, gt_m_fname = kpi_m_link, kpi_m_fname
+gt_p_link, gt_p_fname = kpi_p_link, kpi_p_fname
+gt_c_link, gt_c_fname = kpi_c_link, kpi_c_fname
+gt_o_link, gt_o_fname = kpi_o_link, kpi_o_fname
 
 ca_rule_badge = ", ".join(active_ca_rules) if active_ca_rules else "None"
 inf_bill_badge = ", ".join(active_inf_bills) if active_inf_bills else "None"
@@ -980,34 +1339,34 @@ render_html(f"""
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 8px;">
     <div class="kpi-card">
         <div class="kpi-title">Matching Consumers (OPR=Y, LOAD ≥ 5 KW)</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}" download="{kpi_m_fname}">{format_in(total_consumers)}</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}">{format_in(total_consumers)}</a></div>
         <div class="kpi-subtext">Active Scope: <b>{html.escape(scope_discom)}</b> | {html.escape(scope_div)}</div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Paying Consumers Realization</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" download="{kpi_p_fname}">{format_in(paying_consumers)}</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}">{format_in(paying_consumers)}</a></div>
         <div class="kpi-subtext">Compliance Ratio: <b>{compliance_pct:.1f}%</b> of total matching</div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Current Assessment Accounts</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}">{format_in(ca_consumers)}</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}">{format_in(ca_consumers)}</a></div>
         <div class="kpi-subtext">CA Rule: <b>{html.escape(ca_rule_badge)}</b> | INF_BILL: <b>{html.escape(inf_bill_badge)}</b></div>
     </div>
 </div>
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px;">
     <div class="kpi-card">
         <div class="kpi-title">Total Paid Amount Realization</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" download="{kpi_p_fname}" style="color:#059669 !important;">₹ {format_in(paid_cr, 2)} Cr</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_p_link}" style="color:#059669 !important;">₹ {format_in(paid_cr, 2)} Cr</a></div>
         <div class="kpi-subtext">Full Sum: <b>{format_in(total_paid, 2, prefix='₹ ')}</b></div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Current Assessment Amount</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}" style="color:#0284c7 !important;">₹ {format_in(ca_cr, 2)} Cr</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" style="color:#0284c7 !important;">₹ {format_in(ca_cr, 2)} Cr</a></div>
         <div class="kpi-subtext">Full Sum: <b>{format_in(total_ca, 2, prefix='₹ ')}</b></div>
     </div>
     <div class="kpi-card">
         <div class="kpi-title">Total Cumulative Outstanding</div>
-        <div class="kpi-value"><a class="table-link-num" href="{kpi_o_link}" download="{kpi_o_fname}" style="color:#dc2626 !important;">₹ {format_in(outst_cr, 2)} Cr</a></div>
+        <div class="kpi-value"><a class="table-link-num" href="{kpi_o_link}" style="color:#dc2626 !important;">₹ {format_in(outst_cr, 2)} Cr</a></div>
         <div class="kpi-subtext">Full Sum: <b>{format_in(total_outst, 2, prefix='₹ ')}</b></div>
     </div>
 </div>
@@ -1041,6 +1400,7 @@ with tab1:
         d_name = str(row.discom)
         m_cnt = int(row.matching_consumers)
         p_cnt = int(row.paying_consumers)
+        ca_cnt = int(row.ca_consumers)
         p_amt = float(row.total_paid_amt)
         c_amt = float(row.current_assessment)
         o_amt = float(row.total_outstanding)
@@ -1050,15 +1410,12 @@ with tab1:
         c_cr = c_amt / 1e7
         o_cr = o_amt / 1e7
 
-        # Strict 1:1 metric count download links on EVERY cell
-        m_link = f"app/static/{d_name}_matching.csv.gz"
-        m_fname = f"{d_name}_matching_{m_cnt}_consumers.csv.gz"
-        p_link = f"app/static/{d_name}_paying.csv.gz"
-        p_fname = f"{d_name}_paying_{p_cnt}_consumers.csv.gz"
-        c_link = f"app/static/{d_name}_ca.csv.gz"
-        c_fname = f"{d_name}_ca_consumers.csv.gz"
-        o_link = f"app/static/{d_name}_outstanding.csv.gz"
-        o_fname = f"{d_name}_outstanding_consumers.csv.gz"
+        # Strict 1:1 filtered download links preserving all 13 active filters + DISCOM row
+        row_ov = {"discom": [d_name]}
+        m_link, m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, d_name, overrides=row_ov)
+        p_link, p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, d_name, overrides=row_ov)
+        c_link, c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, d_name, overrides=row_ov)
+        o_link, o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, d_name, overrides=row_ov)
 
         c_dname = make_cell_link(d_name, m_link, m_fname, is_numeric=False)
         c_mcnt = make_cell_link(format_in(m_cnt), m_link, m_fname, is_numeric=True)
@@ -1068,7 +1425,7 @@ with tab1:
         c_ccr = make_cell_link(f"₹ {format_in(c_cr, 2)} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
         c_ocr = make_cell_link(f"₹ {format_in(o_cr, 2)} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
         c_pamt = make_cell_link(format_in(p_amt, 2, prefix="₹ "), p_link, p_fname, is_numeric=True)
-        btn_cell = f'<a class="action-btn" href="{m_link}" download="{m_fname}">⬇️ Download {d_name} ({format_in(m_cnt)} Accts)</a>'
+        btn_cell = f'<a class="action-btn" href="{m_link}">⬇️ Download {d_name} ({format_in(m_cnt)} Accts)</a>'
 
         table_rows_html.append(f"""
         <tr>
@@ -1093,7 +1450,7 @@ with tab1:
     gt_ccr_cell = make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)
     gt_ocr_cell = make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)
     gt_pamt_cell = make_cell_link(format_in(total_paid, 2, prefix="₹ "), gt_p_link, gt_p_fname, is_gt=True)
-    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_m_link}" download="{gt_m_fname}">⬇️ Download Statewide ({format_in(total_consumers)} Accts)</a>'
+    gt_btn_cell = f'<a class="action-btn action-btn-gt" href="{gt_m_link}">⬇️ Download Filtered ({format_in(total_consumers)} Accts)</a>'
 
     gt_row_html = f"""
     <tr class="grand-total-row">
@@ -1179,6 +1536,7 @@ with tab2:
         "matching_consumers": "sum",
         "paying_consumers": "sum",
         "total_paid_amt": "sum",
+        "ca_consumers": "sum",
         "current_assessment": "sum",
         "total_outstanding": "sum"
     }).sort_values(by=["discom", "zone", "circle", "division_code"])
@@ -1207,6 +1565,7 @@ with tab2:
         d_dist = str(row.district)
         m_cnt = int(row.matching_consumers)
         p_cnt = int(row.paying_consumers)
+        ca_cnt = int(row.ca_consumers)
         p_amt = float(row.total_paid_amt)
         c_amt = float(row.current_assessment)
         o_amt = float(row.total_outstanding)
@@ -1216,15 +1575,12 @@ with tab2:
         c_cr = c_amt / 1e7
         o_cr = o_amt / 1e7
 
-        # Strict 1:1 metric count download links on EVERY cell
-        m_link = f"app/static/{d_code}_matching.csv.gz"
-        m_fname = f"{d_code}_matching_{m_cnt}_consumers.csv.gz"
-        p_link = f"app/static/{d_code}_paying.csv.gz"
-        p_fname = f"{d_code}_paying_{p_cnt}_consumers.csv.gz"
-        c_link = f"app/static/{d_code}_ca.csv.gz"
-        c_fname = f"{d_code}_ca_consumers.csv.gz"
-        o_link = f"app/static/{d_code}_outstanding.csv.gz"
-        o_fname = f"{d_code}_outstanding_consumers.csv.gz"
+        # Strict 1:1 filtered download links preserving all 13 active filters + division_code
+        row_ov = {"division_code": [d_code]}
+        m_link, m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, d_code, overrides=row_ov)
+        p_link, p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, d_code, overrides=row_ov)
+        c_link, c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, d_code, overrides=row_ov)
+        o_link, o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, d_code, overrides=row_ov)
 
         c_discom = make_cell_link(d_discom, m_link, m_fname)
         c_zone = make_cell_link(d_zone, m_link, m_fname)
@@ -1238,7 +1594,7 @@ with tab2:
         c_pcr = make_cell_link(f"₹ {format_in(p_cr, 2)} Cr", p_link, p_fname, is_numeric=True, custom_style="color:#059669 !important;")
         c_ccr = make_cell_link(f"₹ {format_in(c_cr, 2)} Cr", c_link, c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
         c_ocr = make_cell_link(f"₹ {format_in(o_cr, 2)} Cr", o_link, o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
-        btn_cell = f'<a class="action-btn" href="{m_link}" download="{m_fname}">⬇️ Download {d_code} ({format_in(m_cnt)} Accts)</a>'
+        btn_cell = f'<a class="action-btn" href="{m_link}">⬇️ Download {d_code} ({format_in(m_cnt)} Accts)</a>'
 
         div_rows_html.append(f"""
         <tr>
@@ -1258,20 +1614,39 @@ with tab2:
         </tr>
         """)
 
-    # Sticky Grand Total Row for Divisions with strict 1:1 metric count download links (Indian Numbering)
-    gt_div_d_cell = make_cell_link("ALL", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_z_cell = make_cell_link("STATEWIDE", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_c_cell = make_cell_link("STATEWIDE", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_code_cell = make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_name = make_cell_link(f"STATEWIDE TOTAL ({format_in(len(div_agg))} DIVISIONS)", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_dist_cell = make_cell_link("ALL DISTRICTS", gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_m_cell = make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)
-    gt_div_p_cell = make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)
-    gt_div_comp = make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)
-    gt_div_pcr = make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)
-    gt_div_ccr = make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)
-    gt_div_ocr = make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)
-    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{gt_m_link}" download="{gt_m_fname}">⬇️ Download Statewide ({format_in(total_consumers)} Accts)</a>'
+    # Sticky Grand Total Row for Divisions (reconciled with displayed search rows)
+    tab2_m = int(div_agg["matching_consumers"].sum())
+    tab2_p = int(div_agg["paying_consumers"].sum())
+    tab2_ca_cnt = int(div_agg["ca_consumers"].sum())
+    tab2_paid_cr = float(div_agg["total_paid_amt"].sum()) / 1e7
+    tab2_ca_cr = float(div_agg["current_assessment"].sum()) / 1e7
+    tab2_out_cr = float(div_agg["total_outstanding"].sum()) / 1e7
+    tab2_comp = (tab2_p / tab2_m * 100) if tab2_m > 0 else 0.0
+    if search_q:
+        tab2_div_ov = {"division_code": sorted(div_agg["division_code"].astype(str).unique().tolist())}
+        t2_gt_m_link, t2_gt_m_fname = register_download_url(export_state, active_dl_filters, "matching", tab2_m, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
+        t2_gt_p_link, t2_gt_p_fname = register_download_url(export_state, active_dl_filters, "paying", tab2_p, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
+        t2_gt_c_link, t2_gt_c_fname = register_download_url(export_state, active_dl_filters, "ca", tab2_ca_cnt, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
+        t2_gt_o_link, t2_gt_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, "SEARCH_DIVISIONS", overrides=tab2_div_ov)
+    else:
+        t2_gt_m_link, t2_gt_m_fname = gt_m_link, gt_m_fname
+        t2_gt_p_link, t2_gt_p_fname = gt_p_link, gt_p_fname
+        t2_gt_c_link, t2_gt_c_fname = gt_c_link, gt_c_fname
+        t2_gt_o_link, t2_gt_o_fname = gt_o_link, gt_o_fname
+
+    gt_div_d_cell = make_cell_link("ALL", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_z_cell = make_cell_link("FILTERED", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_c_cell = make_cell_link("FILTERED", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_code_cell = make_cell_link("GRAND TOTAL", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_name = make_cell_link(f"TOTAL ({format_in(len(div_agg))} DIVISIONS)", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_dist_cell = make_cell_link("ALL IN SCOPE", t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_m_cell = make_cell_link(format_in(tab2_m), t2_gt_m_link, t2_gt_m_fname, is_gt=True)
+    gt_div_p_cell = make_cell_link(format_in(tab2_p), t2_gt_p_link, t2_gt_p_fname, is_gt=True)
+    gt_div_comp = make_cell_link(f"{tab2_comp:.1f}%", t2_gt_p_link, t2_gt_p_fname, is_gt=True)
+    gt_div_pcr = make_cell_link(f"₹ {format_in(tab2_paid_cr, 2)} Cr", t2_gt_p_link, t2_gt_p_fname, is_gt=True)
+    gt_div_ccr = make_cell_link(f"₹ {format_in(tab2_ca_cr, 2)} Cr", t2_gt_c_link, t2_gt_c_fname, is_gt=True)
+    gt_div_ocr = make_cell_link(f"₹ {format_in(tab2_out_cr, 2)} Cr", t2_gt_o_link, t2_gt_o_fname, is_gt=True)
+    gt_div_btn = f'<a class="action-btn action-btn-gt" href="{t2_gt_m_link}">⬇️ Download Filtered ({format_in(tab2_m)} Accts)</a>'
 
     gt_div_row_html = f"""
     <tr class="grand-total-row">
@@ -1348,6 +1723,7 @@ with tab3:
             "matching_consumers": "sum",
             "paying_consumers": "sum",
             "total_paid_amt": "sum",
+            "ca_consumers": "sum",
             "current_assessment": "sum",
             "total_outstanding": "sum"
         }).sort_values(by="matching_consumers", ascending=False)
@@ -1357,20 +1733,18 @@ with tab3:
             l_cat = str(row.load_category)
             m_cnt = int(row.matching_consumers)
             p_cnt = int(row.paying_consumers)
+            ca_cnt = int(row.ca_consumers)
             p_amt = float(row.total_paid_amt) / 1e7
             c_amt = float(row.current_assessment) / 1e7
             o_amt = float(row.total_outstanding) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
             slug = load_range_slug(l_cat)
-            m_url = f"app/static/{slug}_matching.csv.gz"
-            m_fname = f"{slug}_matching_{m_cnt}_consumers.csv.gz"
-            p_url = f"app/static/{slug}_paying.csv.gz"
-            p_fname = f"{slug}_paying_{p_cnt}_consumers.csv.gz"
-            c_url = f"app/static/{slug}_ca.csv.gz"
-            c_fname = f"{slug}_ca_consumers.csv.gz"
-            o_url = f"app/static/{slug}_outstanding.csv.gz"
-            o_fname = f"{slug}_outstanding_consumers.csv.gz"
+            row_ov = {"load_category": [l_cat]}
+            m_url, m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, slug, overrides=row_ov)
+            p_url, p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, slug, overrides=row_ov)
+            c_url, c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, slug, overrides=row_ov)
+            o_url, o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, slug, overrides=row_ov)
 
             c_cat = make_cell_link(f"<b>{l_cat}</b>", m_url, m_fname)
             c_mcnt = make_cell_link(format_in(m_cnt), m_url, m_fname, is_numeric=True)
@@ -1445,12 +1819,17 @@ with tab3:
             o_amt = float(row.total_outstanding) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
-            c_cs = make_cell_link(f"<b>{cs_val}</b>", gt_m_link, gt_m_fname)
-            c_mcnt = make_cell_link(format_in(m_cnt), gt_m_link, gt_m_fname, is_numeric=True)
-            c_pcnt = make_cell_link(format_in(p_cnt), gt_p_link, gt_p_fname, is_numeric=True)
-            c_comp = make_cell_link(f"{comp:.1f}%", gt_p_link, gt_p_fname, is_numeric=True)
-            c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", gt_p_link, gt_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-            c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", gt_o_link, gt_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+            row_ov = {"con_status": [cs_val]}
+            cs_m_link, cs_m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, f"STATUS_{cs_val}", overrides=row_ov)
+            cs_p_link, cs_p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, f"STATUS_{cs_val}", overrides=row_ov)
+            cs_o_link, cs_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, f"STATUS_{cs_val}", overrides=row_ov)
+
+            c_cs = make_cell_link(f"<b>{html.escape(cs_val)}</b>", cs_m_link, cs_m_fname)
+            c_mcnt = make_cell_link(format_in(m_cnt), cs_m_link, cs_m_fname, is_numeric=True)
+            c_pcnt = make_cell_link(format_in(p_cnt), cs_p_link, cs_p_fname, is_numeric=True)
+            c_comp = make_cell_link(f"{comp:.1f}%", cs_p_link, cs_p_fname, is_numeric=True)
+            c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", cs_p_link, cs_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+            c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", cs_o_link, cs_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
 
             cs_rows_html.append(f"""
             <tr>
@@ -1502,6 +1881,7 @@ with tab3:
         "matching_consumers": "sum",
         "paying_consumers": "sum",
         "total_paid_amt": "sum",
+        "ca_consumers": "sum",
         "current_assessment": "sum",
         "total_outstanding": "sum"
     }).sort_values(by="matching_consumers", ascending=False).head(30)
@@ -1511,18 +1891,25 @@ with tab3:
         st_code = str(row.supply_type)
         m_cnt = int(row.matching_consumers)
         p_cnt = int(row.paying_consumers)
+        ca_cnt = int(row.ca_consumers)
         p_amt = float(row.total_paid_amt) / 1e7
         c_amt = float(row.current_assessment) / 1e7
         o_amt = float(row.total_outstanding) / 1e7
         comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
-        c_st = make_cell_link(f"<b>{st_code}</b>", gt_m_link, gt_m_fname)
-        c_mcnt = make_cell_link(format_in(m_cnt), gt_m_link, gt_m_fname, is_numeric=True)
-        c_pcnt = make_cell_link(format_in(p_cnt), gt_p_link, gt_p_fname, is_numeric=True)
-        c_comp = make_cell_link(f"{comp:.1f}%", gt_p_link, gt_p_fname, is_numeric=True)
-        c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", gt_p_link, gt_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
-        c_camt = make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", gt_c_link, gt_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
-        c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", gt_o_link, gt_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
+        row_ov = {"supply_type": [st_code]}
+        st_m_link, st_m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, f"SUPPLY_{st_code}", overrides=row_ov)
+        st_p_link, st_p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, f"SUPPLY_{st_code}", overrides=row_ov)
+        st_c_link, st_c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, f"SUPPLY_{st_code}", overrides=row_ov)
+        st_o_link, st_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, f"SUPPLY_{st_code}", overrides=row_ov)
+
+        c_st = make_cell_link(f"<b>{html.escape(st_code)}</b>", st_m_link, st_m_fname)
+        c_mcnt = make_cell_link(format_in(m_cnt), st_m_link, st_m_fname, is_numeric=True)
+        c_pcnt = make_cell_link(format_in(p_cnt), st_p_link, st_p_fname, is_numeric=True)
+        c_comp = make_cell_link(f"{comp:.1f}%", st_p_link, st_p_fname, is_numeric=True)
+        c_pamt = make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", st_p_link, st_p_fname, is_numeric=True, custom_style="color:#059669 !important;")
+        c_camt = make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", st_c_link, st_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")
+        c_oamt = make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", st_o_link, st_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")
 
         st_rows_html.append(f"""
         <tr>
@@ -1580,38 +1967,47 @@ with tab3:
             "matching_consumers": "sum",
             "paying_consumers": "sum",
             "total_paid_amt": "sum",
+            "ca_consumers": "sum",
             "current_assessment": "sum",
             "total_outstanding": "sum"
         }).sort_values(by="matching_consumers", ascending=False)
         rows_html = []
         for row in agg.itertuples(index=False):
-            val = html.escape(str(getattr(row, col_name)))
+            raw_val = str(getattr(row, col_name))
+            val = html.escape(raw_val)
             m_cnt = int(row.matching_consumers)
             p_cnt = int(row.paying_consumers)
+            ca_cnt = int(row.ca_consumers)
             p_amt = float(row.total_paid_amt) / 1e7
             c_amt = float(row.current_assessment) / 1e7
             o_amt = float(row.total_outstanding) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
+            row_ov = {col_name: [raw_val]}
+            stem = f"{col_name}_{raw_val}"
+            r_m_link, r_m_fname = register_download_url(export_state, active_dl_filters, "matching", m_cnt, stem, overrides=row_ov)
+            r_p_link, r_p_fname = register_download_url(export_state, active_dl_filters, "paying", p_cnt, stem, overrides=row_ov)
+            r_c_link, r_c_fname = register_download_url(export_state, active_dl_filters, "ca", ca_cnt, stem, overrides=row_ov)
+            r_o_link, r_o_fname = register_download_url(export_state, active_dl_filters, "outstanding", None, stem, overrides=row_ov)
             rows_html.append(f"""
             <tr>
-                <td><b>{val}</b></td>
-                <td class="num">{format_in(m_cnt)}</td>
-                <td class="num">{format_in(p_cnt)}</td>
-                <td class="num">{comp:.1f}%</td>
-                <td class="num" style="color:#059669;">₹ {format_in(p_amt, 2)} Cr</td>
-                <td class="num" style="color:#0284c7;">₹ {format_in(c_amt, 2)} Cr</td>
-                <td class="num" style="color:#dc2626;">₹ {format_in(o_amt, 2)} Cr</td>
+                <td>{make_cell_link(f"<b>{val}</b>", r_m_link, r_m_fname)}</td>
+                <td class="num">{make_cell_link(format_in(m_cnt), r_m_link, r_m_fname, is_numeric=True)}</td>
+                <td class="num">{make_cell_link(format_in(p_cnt), r_p_link, r_p_fname, is_numeric=True)}</td>
+                <td class="num">{make_cell_link(f"{comp:.1f}%", r_p_link, r_p_fname, is_numeric=True)}</td>
+                <td class="num">{make_cell_link(f"₹ {format_in(p_amt, 2)} Cr", r_p_link, r_p_fname, is_numeric=True, custom_style="color:#059669 !important;")}</td>
+                <td class="num">{make_cell_link(f"₹ {format_in(c_amt, 2)} Cr", r_c_link, r_c_fname, is_numeric=True, custom_style="color:#0284c7 !important;")}</td>
+                <td class="num">{make_cell_link(f"₹ {format_in(o_amt, 2)} Cr", r_o_link, r_o_fname, is_numeric=True, custom_style="color:#dc2626 !important;")}</td>
             </tr>
             """)
         gt_html = f"""
         <tr class="grand-total-row">
-            <td>GRAND TOTAL</td>
-            <td class="num">{format_in(total_consumers)}</td>
-            <td class="num">{format_in(paying_consumers)}</td>
-            <td class="num">{compliance_pct:.1f}%</td>
-            <td class="num">₹ {format_in(paid_cr, 2)} Cr</td>
-            <td class="num">₹ {format_in(ca_cr, 2)} Cr</td>
-            <td class="num">₹ {format_in(outst_cr, 2)} Cr</td>
+            <td>{make_cell_link("GRAND TOTAL", gt_m_link, gt_m_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(format_in(total_consumers), gt_m_link, gt_m_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(format_in(paying_consumers), gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"{compliance_pct:.1f}%", gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(paid_cr, 2)} Cr", gt_p_link, gt_p_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(ca_cr, 2)} Cr", gt_c_link, gt_c_fname, is_gt=True)}</td>
+            <td class="num">{make_cell_link(f"₹ {format_in(outst_cr, 2)} Cr", gt_o_link, gt_o_fname, is_gt=True)}</td>
         </tr>
         """
         render_html(f"""
