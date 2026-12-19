@@ -68,7 +68,7 @@ def format_in(val, decimals=0, prefix=""):
 
 # ----------------- PAGE CONFIGURATION -----------------
 st.set_page_config(
-    page_title="UPPCL Master Billing MRI & HV Analysis",
+    page_title="UPPCL Master Billing Analysis",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -411,13 +411,30 @@ def render_master_data_selector(key_prefix: str, run_label: str, in_sidebar: boo
                 st.code(log_output)
 
 
+GRAN_STRING_COLS = [
+    "discom", "zone", "circle", "division_code", "division_name", "district",
+    "supply_type", "load_category", "con_status", "bill_cyc_cd", "inf_bill",
+    "ca_rule_valid", "smart_meter_flag", "billed_flag", "oa_config_flag"
+]
+REQUIRED_GRAN_FILTER_COLS = [
+    "bill_cyc_cd", "inf_bill", "ca_rule_valid",
+    "smart_meter_flag", "billed_flag", "oa_config_flag"
+]
+
+def load_range_slug(label: str) -> str:
+    return str(label).strip().replace(" ", "_").replace("-", "_")
+
 @st.cache_data
 def load_datasets(discom_mtime, div_mtime, gran_mtime):
     if not os.path.exists(DISCOM_CSV) or not os.path.exists(DIV_CSV) or not os.path.exists(GRAN_CSV):
         return None, None, None
     discom_df = pd.read_csv(DISCOM_CSV)
     div_df = pd.read_csv(DIV_CSV)
-    gran_df = pd.read_csv(GRAN_CSV)
+    gran_df = pd.read_csv(GRAN_CSV, dtype={c: str for c in GRAN_STRING_COLS}, keep_default_na=False)
+    for col in GRAN_STRING_COLS:
+        if col in gran_df.columns:
+            gran_df[col] = gran_df[col].astype(str).str.strip()
+            gran_df.loc[gran_df[col] == "", col] = "-"
     return discom_df, div_df, gran_df
 
 
@@ -474,11 +491,11 @@ if "master_data_dir" not in st.session_state and run_meta.get("master_data_dir")
     st.session_state["master_data_dir"] = run_meta["master_data_dir"]
 
 # ----------------- APP HEADER -----------------
-st.title("⚡ UPPCL Master Billing Analysis — MRI & HV Cycles")
+st.title("⚡ UPPCL Master Billing Analysis")
 st.caption(
     f"Billing Month: **{billing_badge}** | "
-    "Criteria: `OPR_FLG == 'Y'`, `LOAD >= 5 kW`, `BILL_CYC_CD in ('MRI', 'HV')`, "
-    "Paid Realization: `TOTAL_PAY_AMT`, CA: `INF_BILL == 'N'` & `0 <= CA <= LOAD * ₹10,000/Month`"
+    "Criteria: `OPR_FLG == 'Y'`, `LOAD >= 5 kW` (CEIL converted: `KW×1.0`, `KVA×0.9`, `BHP×0.746`) | "
+    "Interactive Filters: Admin Hierarchy, Load Range, Supply Type, Connection Status, `BILL_CYC_CD`, `INF_BILL`, CA Rule (`YES`/`NO`), Smart Meter, Billed Flag, OA Config"
 )
 
 with st.sidebar:
@@ -497,15 +514,35 @@ if discom_df is None or div_df is None or gran_df is None:
     render_master_data_selector("missing_master", "🚀 Run Extraction Pipeline Now", in_sidebar=False)
     st.stop()
 
+missing_gran_cols = [c for c in REQUIRED_GRAN_FILTER_COLS if c not in gran_df.columns]
+if missing_gran_cols:
+    st.warning(
+        "⚠️ The currently loaded `output/mri_hv_granular_092026.csv` was generated with an older schema "
+        f"and is missing the new filter columns: `{', '.join(missing_gran_cols)}`. "
+        "Please re-run the extraction pipeline below against your Master Data folder to populate all billing cycles and derived filter flags."
+    )
+    render_master_data_selector("schema_refresh_master", "🚀 Re-Run Extraction Pipeline Now", in_sidebar=False)
+    st.stop()
+
 # ----------------- HIERARCHICAL CHECKBOX FILTERING & PERSISTENT USER CHOICE STORAGE -----------------
 # Master dimension domains across UP
 discom_master = sorted(gran_df["discom"].dropna().unique().tolist())
 zone_master = sorted(gran_df["zone"].dropna().unique().tolist())
 circle_master = sorted(gran_df["circle"].dropna().unique().tolist())
 div_master = sorted(gran_df["division_name"].dropna().unique().tolist())
-load_cat_master = ["5 to 9 kW", "Above 9 to 50 kW", "Above 50 kW"]
+
+LOAD_RANGE_ORDER = ["1-4 KW", "5-9 KW", "10-24 KW", "25-50 KW", "Above 50 KW", "Unknown/Invalid"]
+_present_loads = set(gran_df["load_category"].dropna().unique().tolist())
+load_cat_master = [r for r in LOAD_RANGE_ORDER if r in _present_loads] + sorted(_present_loads - set(LOAD_RANGE_ORDER))
+
 supply_type_master = sorted(gran_df["supply_type"].dropna().unique().tolist())
 status_master = sorted(gran_df["con_status"].dropna().unique().tolist())
+bill_cyc_master = sorted(gran_df["bill_cyc_cd"].dropna().unique().tolist())
+inf_bill_master = sorted(gran_df["inf_bill"].dropna().unique().tolist())
+ca_rule_master = [v for v in ["YES", "NO"] if v in set(gran_df["ca_rule_valid"].dropna().unique().tolist())] or sorted(gran_df["ca_rule_valid"].dropna().unique().tolist())
+smart_meter_master = [v for v in ["YES", "NO"] if v in set(gran_df["smart_meter_flag"].dropna().unique().tolist())] or sorted(gran_df["smart_meter_flag"].dropna().unique().tolist())
+billed_flag_master = [v for v in ["Billed", "Unbilled"] if v in set(gran_df["billed_flag"].dropna().unique().tolist())] or sorted(gran_df["billed_flag"].dropna().unique().tolist())
+oa_config_master = [v for v in ["YES", "NO"] if v in set(gran_df["oa_config_flag"].dropna().unique().tolist())] or sorted(gran_df["oa_config_flag"].dropna().unique().tolist())
 
 # Initialize persistent user choice memory for all options across UP (default: all True)
 def init_dim_choices(dim, all_options):
@@ -525,6 +562,12 @@ choices_div = init_dim_choices("div", div_master)
 choices_load_cat = init_dim_choices("load_cat", load_cat_master)
 choices_supply_type = init_dim_choices("supply_type", supply_type_master)
 choices_status = init_dim_choices("con_status", status_master)
+choices_bill_cyc = init_dim_choices("bill_cyc_cd", bill_cyc_master)
+choices_inf_bill = init_dim_choices("inf_bill", inf_bill_master)
+choices_ca_rule = init_dim_choices("ca_rule_valid", ca_rule_master)
+choices_smart_meter = init_dim_choices("smart_meter_flag", smart_meter_master)
+choices_billed_flag = init_dim_choices("billed_flag", billed_flag_master)
+choices_oa_config = init_dim_choices("oa_config_flag", oa_config_master)
 
 def on_filter_checkbox_toggle(key_prefix, opt, is_searching, available_options, matching_options):
     widget_key = f"{key_prefix}_chk_{opt}"
@@ -731,8 +774,7 @@ def render_hierarchical_checkbox_dropdown(label, available_options, key_prefix):
 
 def compute_omnidirectional_filter_options(gran_df, dim_configs):
     """
-    Computes available options across all 7 filter dimensions
-    (DISCOM, ZONE, CIRCLE, DIVISION, LOAD CATEGORY, SUPPLY TYPE, CONNECTION STATUS)
+    Computes available options across all configured filter dimensions
     using high-performance omni-directional (universal bidirectional) cross-filtering (Rule #12).
     Pre-computes single-pass boolean masks and combines them with vectorized NumPy operations
     for sub-second responsiveness without compromising filtering integrity.
@@ -767,8 +809,17 @@ def compute_omnidirectional_filter_options(gran_df, dim_configs):
 
 # ----------------- 1. CONTEXTUAL DROPDOWN FILTERS ABOVE SUMMARIES (RULE #7) -----------------
 with st.container():
-    st.markdown("#### 🔍 Contextual Navigation & Administrative Filters")
-    
+    hdr_col, rst_col = st.columns([4, 1])
+    with hdr_col:
+        st.markdown("#### 🔍 Contextual Navigation, Attribute & Rule Filters")
+    with rst_col:
+        if st.button("🔄 Reset All Filters", use_container_width=True):
+            saved_master_dir = st.session_state.get("master_data_dir", "")
+            st.session_state.clear()
+            if saved_master_dir:
+                st.session_state["master_data_dir"] = saved_master_dir
+            st.rerun()
+
     dim_configs = {
         "discom": {"col": "discom", "master": discom_master},
         "zone": {"col": "zone", "master": zone_master},
@@ -777,6 +828,12 @@ with st.container():
         "load_cat": {"col": "load_category", "master": load_cat_master},
         "supply_type": {"col": "supply_type", "master": supply_type_master},
         "con_status": {"col": "con_status", "master": status_master},
+        "bill_cyc_cd": {"col": "bill_cyc_cd", "master": bill_cyc_master},
+        "inf_bill": {"col": "inf_bill", "master": inf_bill_master},
+        "ca_rule_valid": {"col": "ca_rule_valid", "master": ca_rule_master},
+        "smart_meter_flag": {"col": "smart_meter_flag", "master": smart_meter_master},
+        "billed_flag": {"col": "billed_flag", "master": billed_flag_master},
+        "oa_config_flag": {"col": "oa_config_flag", "master": oa_config_master},
     }
 
     avail_options = compute_omnidirectional_filter_options(gran_df, dim_configs)
@@ -792,23 +849,29 @@ with st.container():
     with f_c4:
         active_divs = render_hierarchical_checkbox_dropdown("4. DIVISIONS", avail_options["div"], "div")
 
-    # Row 2: Consumer Attributes & Reset Action (Omni-Directional Cascading)
+    # Row 2: Consumer & Billing Attributes (Omni-Directional Cascading)
     f_r1, f_r2, f_r3, f_r4 = st.columns(4)
     with f_r1:
-        active_load_cats = render_hierarchical_checkbox_dropdown("5. LOAD CATEGORIES", avail_options["load_cat"], "load_cat")
+        active_load_cats = render_hierarchical_checkbox_dropdown("5. LOAD RANGE", avail_options["load_cat"], "load_cat")
     with f_r2:
-        active_supply_types = render_hierarchical_checkbox_dropdown("6. SUPPLY TYPES", avail_options["supply_type"], "supply_type")
+        active_supply_types = render_hierarchical_checkbox_dropdown("6. SUPPLY TYPE", avail_options["supply_type"], "supply_type")
     with f_r3:
         active_statuses = render_hierarchical_checkbox_dropdown("7. CONNECTION STATUS", avail_options["con_status"], "con_status")
     with f_r4:
-        st.write("")
-        st.write("")
-        if st.button("🔄 Reset All Filters", use_container_width=True):
-            saved_master_dir = st.session_state.get("master_data_dir", "")
-            st.session_state.clear()
-            if saved_master_dir:
-                st.session_state["master_data_dir"] = saved_master_dir
-            st.rerun()
+        active_bill_cycs = render_hierarchical_checkbox_dropdown("8. BILL_CYC_CD", avail_options["bill_cyc_cd"], "bill_cyc_cd")
+
+    # Row 3: Billing Rules & Derived Flags (Omni-Directional Cascading)
+    f_b1, f_b2, f_b3, f_b4, f_b5 = st.columns(5)
+    with f_b1:
+        active_inf_bills = render_hierarchical_checkbox_dropdown("9. INF_BILL", avail_options["inf_bill"], "inf_bill")
+    with f_b2:
+        active_ca_rules = render_hierarchical_checkbox_dropdown("10. CA RULE (≤ ₹10k/kW)", avail_options["ca_rule_valid"], "ca_rule_valid")
+    with f_b3:
+        active_smart_meters = render_hierarchical_checkbox_dropdown("11. SMART METER FLAG", avail_options["smart_meter_flag"], "smart_meter_flag")
+    with f_b4:
+        active_billed_flags = render_hierarchical_checkbox_dropdown("12. BILLED FLAG", avail_options["billed_flag"], "billed_flag")
+    with f_b5:
+        active_oa_configs = render_hierarchical_checkbox_dropdown("13. OA_CONFIG FLAG", avail_options["oa_config_flag"], "oa_config_flag")
 
 # Apply active selections simultaneously using fast narrowed-only NumPy filtering (Rule #12)
 filter_conditions = []
@@ -826,6 +889,18 @@ if len(active_supply_types) < len(supply_type_master):
     filter_conditions.append(gran_df["supply_type"].isin(active_supply_types).to_numpy())
 if len(active_statuses) < len(status_master):
     filter_conditions.append(gran_df["con_status"].isin(active_statuses).to_numpy())
+if len(active_bill_cycs) < len(bill_cyc_master):
+    filter_conditions.append(gran_df["bill_cyc_cd"].isin(active_bill_cycs).to_numpy())
+if len(active_inf_bills) < len(inf_bill_master):
+    filter_conditions.append(gran_df["inf_bill"].isin(active_inf_bills).to_numpy())
+if len(active_ca_rules) < len(ca_rule_master):
+    filter_conditions.append(gran_df["ca_rule_valid"].isin(active_ca_rules).to_numpy())
+if len(active_smart_meters) < len(smart_meter_master):
+    filter_conditions.append(gran_df["smart_meter_flag"].isin(active_smart_meters).to_numpy())
+if len(active_billed_flags) < len(billed_flag_master):
+    filter_conditions.append(gran_df["billed_flag"].isin(active_billed_flags).to_numpy())
+if len(active_oa_configs) < len(oa_config_master):
+    filter_conditions.append(gran_df["oa_config_flag"].isin(active_oa_configs).to_numpy())
 
 if not filter_conditions:
     df_filtered = gran_df
@@ -875,7 +950,7 @@ if len(active_divs) == 1 and not df_filtered.empty:
 elif len(active_discoms) == 1:
     kpi_slug = str(active_discoms[0])
 elif len(active_load_cats) == 1:
-    kpi_slug = active_load_cats[0].replace(" ", "_")
+    kpi_slug = load_range_slug(active_load_cats[0])
 else:
     kpi_slug = "ALL_UP"
 
@@ -898,10 +973,13 @@ gt_c_fname = "ALL_UP_ca_consumers.csv.gz"
 gt_o_link = "app/static/ALL_UP_outstanding.csv.gz"
 gt_o_fname = "ALL_UP_outstanding_consumers.csv.gz"
 
+ca_rule_badge = ", ".join(active_ca_rules) if active_ca_rules else "None"
+inf_bill_badge = ", ".join(active_inf_bills) if active_inf_bills else "None"
+
 render_html(f"""
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 8px;">
     <div class="kpi-card">
-        <div class="kpi-title">Matching Consumers (MRI & HV)</div>
+        <div class="kpi-title">Matching Consumers (OPR=Y, LOAD ≥ 5 KW)</div>
         <div class="kpi-value"><a class="table-link-num" href="{kpi_m_link}" download="{kpi_m_fname}">{format_in(total_consumers)}</a></div>
         <div class="kpi-subtext">Active Scope: <b>{html.escape(scope_discom)}</b> | {html.escape(scope_div)}</div>
     </div>
@@ -913,7 +991,7 @@ render_html(f"""
     <div class="kpi-card">
         <div class="kpi-title">Current Assessment Accounts</div>
         <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}">{format_in(ca_consumers)}</a></div>
-        <div class="kpi-subtext">Normal Bills (INF_BILL='N') within ₹10k/kW ceiling</div>
+        <div class="kpi-subtext">CA Rule: <b>{html.escape(ca_rule_badge)}</b> | INF_BILL: <b>{html.escape(inf_bill_badge)}</b></div>
     </div>
 </div>
 <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 20px;">
@@ -923,7 +1001,7 @@ render_html(f"""
         <div class="kpi-subtext">Full Sum: <b>{format_in(total_paid, 2, prefix='₹ ')}</b></div>
     </div>
     <div class="kpi-card">
-        <div class="kpi-title">Current Assessment (Normal Bills)</div>
+        <div class="kpi-title">Current Assessment Amount</div>
         <div class="kpi-value"><a class="table-link-num" href="{kpi_c_link}" download="{kpi_c_fname}" style="color:#0284c7 !important;">₹ {format_in(ca_cr, 2)} Cr</a></div>
         <div class="kpi-subtext">Full Sum: <b>{format_in(total_ca, 2, prefix='₹ ')}</b></div>
     </div>
@@ -946,7 +1024,7 @@ tab1, tab2, tab3, tab4 = st.tabs([
 # ----------------- TAB 1: DISCOM & ZONE SUMMARY WITH GRAND TOTAL & HYPERLINKS -----------------
 with tab1:
     st.subheader("DISCOM-Wise Aggregate Summary (with Grand Total & Superset Dossier Hyperlinks)")
-    st.caption("Click on any DISCOM Name, Matching Consumers, or the Download Action link to download the complete 161-column superset consumer list.")
+    st.caption("Click on any DISCOM Name, Matching Consumers, or the Download Action link to download the complete superset consumer dossier.")
 
     discom_agg = df_filtered.groupby("discom", as_index=False).agg({
         "matching_consumers": "sum",
@@ -1092,7 +1170,7 @@ with tab1:
 # ----------------- TAB 2: DIVISION HIERARCHY BREAKDOWN & SUPERSET DOSSIERS -----------------
 with tab2:
     st.subheader("Division Hierarchy Breakdown & Superset Dossier Downloads")
-    st.caption("Every division row features in-cell download hyperlinks on the Division Code, Division Name, and Matching Count to download the verified 161-column superset consumer list.")
+    st.caption("Every division row features in-cell download hyperlinks on the Division Code, Division Name, and Matching Count to download the verified superset consumer dossier.")
 
     div_agg = df_filtered.groupby(
         ["discom", "zone", "circle", "division_code", "division_name", "district"], 
@@ -1284,7 +1362,7 @@ with tab3:
             o_amt = float(row.total_outstanding) / 1e7
             comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
 
-            slug = l_cat.replace(" ", "_")
+            slug = load_range_slug(l_cat)
             m_url = f"app/static/{slug}_matching.csv.gz"
             m_fname = f"{slug}_matching_{m_cnt}_consumers.csv.gz"
             p_url = f"app/static/{slug}_paying.csv.gz"
@@ -1493,35 +1571,117 @@ with tab3:
     """
     render_html(st_table_html)
 
+    st.markdown("---")
+    st.write("##### 🔄 Billing Cycle (`BILL_CYC_CD`) & Derived Flag Breakdowns:")
+
+    def _render_dim_breakdown(col_name, heading, col_label, max_h=300):
+        st.write(f"**{heading}**")
+        agg = df_filtered.groupby(col_name, as_index=False).agg({
+            "matching_consumers": "sum",
+            "paying_consumers": "sum",
+            "total_paid_amt": "sum",
+            "current_assessment": "sum",
+            "total_outstanding": "sum"
+        }).sort_values(by="matching_consumers", ascending=False)
+        rows_html = []
+        for row in agg.itertuples(index=False):
+            val = html.escape(str(getattr(row, col_name)))
+            m_cnt = int(row.matching_consumers)
+            p_cnt = int(row.paying_consumers)
+            p_amt = float(row.total_paid_amt) / 1e7
+            c_amt = float(row.current_assessment) / 1e7
+            o_amt = float(row.total_outstanding) / 1e7
+            comp = (p_cnt / m_cnt * 100) if m_cnt > 0 else 0.0
+            rows_html.append(f"""
+            <tr>
+                <td><b>{val}</b></td>
+                <td class="num">{format_in(m_cnt)}</td>
+                <td class="num">{format_in(p_cnt)}</td>
+                <td class="num">{comp:.1f}%</td>
+                <td class="num" style="color:#059669;">₹ {format_in(p_amt, 2)} Cr</td>
+                <td class="num" style="color:#0284c7;">₹ {format_in(c_amt, 2)} Cr</td>
+                <td class="num" style="color:#dc2626;">₹ {format_in(o_amt, 2)} Cr</td>
+            </tr>
+            """)
+        gt_html = f"""
+        <tr class="grand-total-row">
+            <td>GRAND TOTAL</td>
+            <td class="num">{format_in(total_consumers)}</td>
+            <td class="num">{format_in(paying_consumers)}</td>
+            <td class="num">{compliance_pct:.1f}%</td>
+            <td class="num">₹ {format_in(paid_cr, 2)} Cr</td>
+            <td class="num">₹ {format_in(ca_cr, 2)} Cr</td>
+            <td class="num">₹ {format_in(outst_cr, 2)} Cr</td>
+        </tr>
+        """
+        render_html(f"""
+        <div class="table-container" style="max-height: {max_h}px;">
+            <table class="custom-table">
+                <thead>
+                    <tr>
+                        <th>{col_label}</th>
+                        <th class="num">Matching</th>
+                        <th class="num">Paying</th>
+                        <th class="num">Comp %</th>
+                        <th class="num">Paid (₹ Cr)</th>
+                        <th class="num">CA (₹ Cr)</th>
+                        <th class="num">Outst (₹ Cr)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {"".join(rows_html)}
+                    {gt_html}
+                </tbody>
+            </table>
+        </div>
+        """)
+
+    f_col1, f_col2 = st.columns(2)
+    with f_col1:
+        _render_dim_breakdown("bill_cyc_cd", "Billing Cycle (BILL_CYC_CD):", "BILL_CYC_CD", max_h=340)
+        _render_dim_breakdown("ca_rule_valid", "Current Assessment Rule (0 ≤ CA ≤ LOAD_KW × ₹10,000):", "CA Rule Valid")
+        _render_dim_breakdown("billed_flag", "Billed Flag (LAST_BILL_DATE in Master Month/Year):", "Billed Flag")
+    with f_col2:
+        _render_dim_breakdown("inf_bill", "Infructuous Bill Flag (INF_BILL):", "INF_BILL", max_h=340)
+        _render_dim_breakdown("smart_meter_flag", "Smart Meter Flag (CMPRESYS_CODE contains 'MD'):", "Smart Meter")
+        _render_dim_breakdown("oa_config_flag", "OA Config Flag (MTR_CONFIG_TY_CD contains 'OA'):", "OA Config")
+
 # ----------------- TAB 4: EXTRACTION CRITERIA & METHODOLOGY -----------------
 with tab4:
     st.subheader("Operational, Regulatory & Analytical Specifications")
     active_master_label = st.session_state.get("master_data_dir") or run_meta.get("master_data_dir") or "user-selected master data folder"
     st.markdown(f"This platform rigorously evaluates the complete **{billing_badge}** UPPCL master billing registers (`{active_master_label}`):")
     st.markdown(r"""
-    ### 1. Extraction Conditions
+    ### 1. Extraction Criteria
     1. **Operational Status (`OPR_FLG == 'Y'`):**
        - Captures energized and active electrical connections across all 5 DISCOMs.
-    2. **Contracted Load (`LOAD >= 5`):**
-       - Isolates high-load connections having sanctioned load $\ge 5$ kW, 5 kVA, or 5 BHP.
-    3. **Billing Cycles (`BILL_CYC_CD in ('MRI', 'HV')`):**
-       - Isolates strictly **`MRI`** (Meter Reading Instrument) and **`HV`** (High Voltage) cycles.
-       - Disregards Spot Billing (`SBM`), quarterly cycles (`QB01`), and automatic smart meter cycles (`MD01`, `MD03`).
+    2. **Converted Contracted Load (`LOAD >= 5 KW`):**
+       - Applies `CEIL` to raw `LOAD`, multiplies by unit factor (`KW × 1.0`, `KVA × 0.9`, `BHP × 0.746`), and applies `CEIL` again (no conventional rounding).
+       - Excludes zero, negative, missing-unit, or invalid loads (`Unknown/Invalid`).
+       - All billing cycles (`MRI`, `HV`, `SBM`, `QB01`, `MD01`, `MD03`, etc.) are retained during extraction.
 
-    ### 2. Financial Metrics & Formulas
-    - **Total Paid Realization (`TOTAL_PAY_AMT`):**
-      - Sum of all payment receipts realized during the selected billing cycle.
-    - **Current Assessment (`CURRENT_ASSESSMENT`):**
-      - **Normal Bills Only:** Evaluates connections with `INF_BILL == 'N'` (excludes infructuous bills `INF_BILL != 'N'`).
-      - **Dynamic Outlier Ceiling:** Excludes negative adjustments and values exceeding $\text{LOAD} \times ₹10,000$ per month ($0 \le \text{CA} \le \text{LOAD} \times 10,000$).
-    - **Total Cumulative Outstanding (`TOTAL_OUTSTANDING`):**
-      - Net cumulative ledger dues and arrears owed by consumers.
+    ### 2. Interactive Contextual Filters (13 Omnidirectional Checkboxes)
+    - **Administrative Hierarchy:** `DISCOM`, `Zone`, `Circle`, `Division`
+    - **Load Range:** `5-9 KW`, `10-24 KW`, `25-50 KW`, `Above 50 KW`
+    - **Supply Type (`SUPPLY_TYPE`)** & **Connection Status (`CON_STATUS`)**
+    - **Billing Cycle (`BILL_CYC_CD`)** — moved from extraction criterion to interactive filter
+    - **Infructuous Bill Flag (`INF_BILL`)** — interactive filter
+    - **Current Assessment Rule (`YES` / `NO`):** `0 <= CURRENT_ASSESSMENT <= LOAD_KW × ₹10,000/Month`
+    - **Smart Meter Flag (`YES` / `NO`):** `YES` if `CMPRESYS_CODE` contains `MD` (case-insensitive)
+    - **Billed Flag (`Billed` / `Unbilled`):** `Billed` if `LAST_BILL_DATE` falls within Master Month & Year
+    - **OA Config Flag (`YES` / `NO`):** `YES` if `MTR_CONFIG_TY_CD` contains `OA` (case-insensitive)
 
-    ### 3. Administrative Mapping & Parity
+    ### 3. Additional Derived Columns (in Superset Consumer Dossiers)
+    - **Paid Flag:** `Paid` if `TOTAL_PAY_AMT > 0`, else `Unpaid`.
+    - **Tariff Category:** Precedence-ordered mapping from `SUPPLY_TYPE` (`LMV-10`, `LMV-11`, `LMV-1`..`LMV-9`, `HV-1`..`HV-4`, `Unknown`).
+    - **Converted Load (KW)** & **Load Range** from `LOAD` and `LOAD_UNIT`.
+
+    ### 4. Financial Metrics
+    - **Total Paid Realization (`TOTAL_PAY_AMT`):** Sum of all payment receipts realized during the selected billing cycle.
+    - **Current Assessment (`CURRENT_ASSESSMENT`):** Controlled interactively by `INF_BILL` and `CA Rule (YES/NO)` filters.
+    - **Total Cumulative Outstanding (`TOTAL_OUTSTANDING`):** Net cumulative ledger dues and arrears owed by consumers.
+
+    ### 5. Administrative Mapping & Superset Consumer Dossiers
     - Administrative hierarchy mapped using authoritative reference `D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx` (`Major Divisions` sheet).
-    - Mapped attributes: `DISCOM`, `ZONE_NAME`, `CIRCLE_NAME`, `DIV_CODE`, `DIVISION_NAME`, `DISTRICT`.
-
-    ### 4. Superset Consumer Dossiers
-    - Each division dossier contains all **161 columns** (7 administrative hierarchy columns prepended to the 154 raw master billing columns).
-    - Consolidated DISCOM and statewide archives allow complete end-to-end reconciliation and field audits.
+    - Each division dossier contains the raw master billing columns prepended with 16 administrative and derived columns (totaling 170 columns for standard 154-column raw registers).
     """)

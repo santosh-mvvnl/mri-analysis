@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
 r"""
-MRI Analysis - Master Billing Data Processor (MRI & HV Focus with Superset Dossiers)
+MRI Analysis - Master Billing Data Processor (All Billing Cycles with Superset Dossiers)
 Author: santosh-mvvnl
 Repository: MRI Analysis
 
 Purpose:
   Reads compressed master billing data (.csv.gz) across UP DISCOMs
   (DVVNL, KESCO, MVVNL, PuVVNL, PVVNL) and generates DISCOM, Division,
-  Multi-Dimensional Sliced summaries, and Division-wise Consumer Dossiers (154+ columns)
-  based on the following criteria:
+  Multi-Dimensional Sliced summaries, and Division-wise Consumer Dossiers
+  based on the following extraction criteria:
     - OPR_FLG == 'Y' (Operational active consumer accounts)
-    - LOAD >= 5 (Sanctioned load 5 kW/kVA/BHP and above)
-    - BILL_CYC_CD in ('MRI', 'HV') (Strictly MRI and High-Voltage cycles)
+    - LOAD >= 5 kW (converted via CEIL and unit factor: KW*1.0, KVA*0.9, BHP*0.746)
+    - Derived Filter Dimensions:
+        * LOAD_RANGE (5-9 KW, 10-24 KW, 25-50 KW, Above 50 KW)
+        * SUPPLY_TYPE & TARIFF_CATEGORY
+        * CON_STATUS
+        * BILL_CYC_CD (all billing cycles retained; used as interactive filter)
+        * INF_BILL (used as interactive filter)
+        * CA_RULE_VALID (YES/NO for 0 <= CURRENT_ASSESSMENT <= LOAD_KW * Rs 10,000/Month)
+        * SMART_METER_FLAG (YES/NO from CMPRESYS_CODE containing 'MD')
+        * BILLED_FLAG (Billed/Unbilled from LAST_BILL_DATE vs master month/year)
+        * PAID_FLAG (Paid/Unpaid from TOTAL_PAY_AMT > 0)
+        * OA_CONFIG_FLAG (YES/NO from MTR_CONFIG_TY_CD containing 'OA')
     - Paid Amount is taken from TOTAL_PAY_AMT
-    - Current Assessment: Normal bills only (INF_BILL == 'N') and excluding
-      outliers (0 <= CURRENT_ASSESSMENT <= LOAD * 10,00,000 Rs/Month)
     - Total Outstanding: sum of TOTAL_OUTSTANDING
     - Mapped with D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx (Major Divisions)
-    - Exports 154-column superset consumer dossiers per division for instant download
+    - Exports complete superset consumer dossiers (154 raw + 16 administrative/derived columns)
 """
 
 import os
@@ -27,10 +35,12 @@ import glob
 import gzip
 import csv
 import json
+import math
 import time
 import shutil
 import argparse
 from datetime import datetime
+from typing import Any, Optional, Tuple
 import pandas as pd
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from collections import defaultdict
@@ -38,6 +48,242 @@ from collections import defaultdict
 DEFAULT_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
 DISCOMS = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 DEFAULT_RATE_PER_KW = 10000.0  # Rs. 10,000 / kW / Month
+
+MONTH_ABBR_MAP = {
+    "JAN": ("January", "01"), "FEB": ("February", "02"), "MAR": ("March", "03"),
+    "APR": ("April", "04"), "MAY": ("May", "05"), "JUN": ("June", "06"),
+    "JUL": ("July", "07"), "AUG": ("August", "08"), "SEP": ("September", "09"),
+    "OCT": ("October", "10"), "NOV": ("November", "11"), "DEC": ("December", "12"),
+}
+MONTH_SHORT_TO_NUM = {k: v[1] for k, v in MONTH_ABBR_MAP.items()}
+
+LOAD_RANGE_SLUGS = {
+    "5-9 KW": "5_9_KW",
+    "10-24 KW": "10_24_KW",
+    "25-50 KW": "25_50_KW",
+    "Above 50 KW": "Above_50_KW",
+}
+
+
+# ----------------- DERIVED COLUMN TRANSFORMATIONS (SECTION 3) -----------------
+
+def derive_billed_flag(last_bill_date_str: str, master_month: str, master_year: str) -> str:
+    """
+    3.1 Billed Flag:
+    - Billed: If LAST_BILL_DATE falls within the selected Master Month and Master Year.
+    - Unbilled: Otherwise (blank, invalid, or outside month/year).
+    """
+    if not last_bill_date_str or pd.isna(last_bill_date_str):
+        return "Unbilled"
+    if not master_month or not master_year:
+        return "Unbilled"
+    s = str(last_bill_date_str).strip().upper()
+    if not s or s in ("-", "NAN", "NULL", "NONE"):
+        return "Unbilled"
+
+    try:
+        m_target_num = f"{int(master_month):02d}"
+    except (ValueError, TypeError):
+        return "Unbilled"
+    m_target_short = [k for k, v in MONTH_SHORT_TO_NUM.items() if v == m_target_num]
+    m_short = m_target_short[0] if m_target_short else ""
+    y_target = str(master_year).strip()
+    y_short = y_target[-2:]
+
+    # Match format like DD-MMM-YYYY (e.g. 05-OCT-2026)
+    match_dmy = re.search(r'(\d{1,2})[-/ ]([A-Z]{3})[-/ ](\d{2,4})', s)
+    if match_dmy:
+        d_mon = match_dmy.group(2)
+        d_yr = match_dmy.group(3)
+        if len(d_yr) == 2:
+            yr_match = (d_yr == y_short)
+        else:
+            yr_match = (d_yr == y_target)
+        if d_mon == m_short and yr_match:
+            return "Billed"
+        return "Unbilled"
+
+    # Match format like YYYY-MM-DD
+    match_num = re.search(r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})', s)
+    if match_num:
+        d_yr = match_num.group(1)
+        d_mon = f"{int(match_num.group(2)):02d}"
+        if d_yr == y_target and d_mon == m_target_num:
+            return "Billed"
+        return "Unbilled"
+
+    # Match format like DD-MM-YYYY
+    match_num2 = re.search(r'(\d{1,2})[-/](\d{1,2})[-/](\d{4})', s)
+    if match_num2:
+        d_mon = f"{int(match_num2.group(2)):02d}"
+        d_yr = match_num2.group(3)
+        if d_yr == y_target and d_mon == m_target_num:
+            return "Billed"
+        return "Unbilled"
+
+    return "Unbilled"
+
+
+def derive_paid_flag(total_pay_amt_val: Any) -> str:
+    """
+    3.2 Paid Flag:
+    - Paid: If TOTAL_PAY_AMT > 0.
+    - Unpaid: If TOTAL_PAY_AMT <= 0, blank, or null.
+    """
+    if total_pay_amt_val is None or pd.isna(total_pay_amt_val):
+        return "Unpaid"
+    try:
+        val = float(total_pay_amt_val)
+        return "Paid" if val > 0 else "Unpaid"
+    except (ValueError, TypeError):
+        return "Unpaid"
+
+
+def derive_tariff_category(supply_type_val: Any) -> str:
+    """
+    3.3 Tariff Category:
+    Evaluated with strict precedence:
+    - LMV-10: Starts with 10 and length is exactly 3
+    - LMV-11: Starts with 11 and length is exactly 3
+    - LMV-1: Starts with 1, exactly 2 characters, numeric
+    - LMV-2..LMV-9: Starts with 2..9
+    - HV-1..HV-4: Starts with H1..H4 (case-insensitive)
+    - Unknown: Otherwise
+    """
+    if supply_type_val is None or pd.isna(supply_type_val):
+        return "Unknown"
+    st = str(supply_type_val).strip().upper()
+    if not st:
+        return "Unknown"
+
+    # Precedence rule: check 10 and 11 first
+    if st.startswith("10") and len(st) == 3:
+        return "LMV-10"
+    if st.startswith("11") and len(st) == 3:
+        return "LMV-11"
+    if st.startswith("1") and len(st) == 2 and st.isdigit():
+        return "LMV-1"
+
+    if st.startswith("2"):
+        return "LMV-2"
+    if st.startswith("3"):
+        return "LMV-3"
+    if st.startswith("4"):
+        return "LMV-4"
+    if st.startswith("5"):
+        return "LMV-5"
+    if st.startswith("6"):
+        return "LMV-6"
+    if st.startswith("7"):
+        return "LMV-7"
+    if st.startswith("8"):
+        return "LMV-8"
+    if st.startswith("9"):
+        return "LMV-9"
+
+    if st.startswith("H1"):
+        return "HV-1"
+    if st.startswith("H2"):
+        return "HV-2"
+    if st.startswith("H3"):
+        return "HV-3"
+    if st.startswith("H4"):
+        return "HV-4"
+
+    return "Unknown"
+
+
+def derive_oa_config(mtr_config_ty_cd: Any) -> str:
+    """
+    3.4 OA Configuration Flag:
+    - YES: If MTR_CONFIG_TY_CD contains substring 'OA' (case-insensitive).
+    - NO: Otherwise.
+    """
+    if mtr_config_ty_cd is None or pd.isna(mtr_config_ty_cd):
+        return "NO"
+    s = str(mtr_config_ty_cd).strip().upper()
+    return "YES" if "OA" in s else "NO"
+
+
+def derive_smart_meter_flag(cmpresys_cd: Any) -> str:
+    """
+    3.5 Smart Meter Flag:
+    - YES: If CMPRESYS_CODE contains substring 'MD' (case-insensitive).
+    - NO: Otherwise.
+    """
+    if cmpresys_cd is None or pd.isna(cmpresys_cd):
+        return "NO"
+    s = str(cmpresys_cd).strip().upper()
+    return "YES" if "MD" in s else "NO"
+
+
+def convert_load_kw_and_range(load_val: Any, unit_val: Any) -> Tuple[Optional[int], str]:
+    """
+    3.6 Load Conversion and Load Range:
+    Rules:
+    - Apply CEIL to original LOAD to obtain next whole number.
+    - Identify original unit from LOAD_UNIT:
+      - KW: LOAD * 1.0
+      - KVA: LOAD * 0.9
+      - BHP: LOAD * 0.746
+    - Apply CEIL to converted load to obtain next whole number.
+    - Do not round off using conventional rounding.
+    - Example: 5.2 KVA -> CEIL(5.2)*0.9 = 6*0.9 = 5.4 -> CEIL(5.4) = 6 KW.
+    - Example: 10.5 BHP -> CEIL(10.5)*0.746 = 11*0.746 = 8.206 -> CEIL(8.206) = 9 KW.
+    - Unknown/Invalid for 0, negative, missing unit, or invalid loads.
+    """
+    if load_val is None or pd.isna(load_val) or unit_val is None or pd.isna(unit_val):
+        return None, "Unknown/Invalid"
+
+    try:
+        raw_load = float(load_val)
+    except (ValueError, TypeError):
+        return None, "Unknown/Invalid"
+
+    if raw_load <= 0:
+        return None, "Unknown/Invalid"
+
+    unit = str(unit_val).strip().upper()
+    ceil_orig = math.ceil(raw_load)
+
+    if unit == "KW":
+        converted = float(ceil_orig)
+    elif unit == "KVA":
+        converted = ceil_orig * 0.9
+    elif unit == "BHP":
+        converted = ceil_orig * 0.746
+    else:
+        return None, "Unknown/Invalid"
+
+    load_kw = math.ceil(converted)
+
+    if 1 <= load_kw <= 4:
+        rng = "1-4 KW"
+    elif 5 <= load_kw <= 9:
+        rng = "5-9 KW"
+    elif 10 <= load_kw <= 24:
+        rng = "10-24 KW"
+    elif 25 <= load_kw <= 50:
+        rng = "25-50 KW"
+    elif load_kw > 50:
+        rng = "Above 50 KW"
+    else:
+        rng = "Unknown/Invalid"
+
+    return load_kw, rng
+
+
+def infer_file_month_year(file_name: str, fallback_dir: str = "") -> Tuple[str, str]:
+    """Infer (MM, YYYY) authentically from source filename or parent folder name."""
+    m = re.search(r"_(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[_-]?(\d{4})", file_name, re.IGNORECASE)
+    if m:
+        return MONTH_SHORT_TO_NUM[m.group(1).upper()], m.group(2)
+    if fallback_dir:
+        folder_name = os.path.basename(os.path.normpath(fallback_dir))
+        m_dir = re.match(r"^(0[1-9]|1[0-2])(\d{4})$", folder_name)
+        if m_dir:
+            return m_dir.group(1), m_dir.group(2)
+    return "", ""
 
 
 def choose_master_data_folder(initial_dir: str = "") -> str:
@@ -256,14 +502,19 @@ def get_load_category(load_val: float) -> str:
 def process_file(args_tuple):
     """
     Worker function to process a single .csv.gz file.
-    Streams raw archive, filters matching rows, computes metrics, and writes
-    the division's 154-column consumer dossier to output/consumer_dossiers/<div_code>.csv.gz.
+    Streams raw archive, filters matching rows (OPR_FLG == 'Y', converted LOAD >= 5 KW),
+    derives filter dimensions, computes metrics, and streams division consumer dossiers
+    directly to output/consumer_dossiers/<div_code>_<variant>.csv.gz to keep RAM flat.
     """
-    file_path, rate_per_kw, dossiers_dir, div_info = args_tuple
+    file_path, rate_per_kw, dossiers_dir, div_info, master_month, master_year = args_tuple
     discom = os.path.basename(os.path.dirname(file_path))
     file_name = os.path.basename(file_path)
     div_code = parse_division_code(file_name)
-    
+
+    file_month, file_year = infer_file_month_year(file_name)
+    if not file_month or not file_year:
+        file_month, file_year = master_month, master_year
+
     total_rows = 0
     total_consumers = 0
     paying_consumers = 0
@@ -271,29 +522,29 @@ def process_file(args_tuple):
     ca_consumers = 0
     total_ca_amt = 0.0
     total_outstanding_amt = 0.0
-    
-    # Slices: (supply_type, load_cat, con_status) -> metrics
+
+    # Slices: (supply_type, load_range, con_status, bill_cyc_cd, inf_bill,
+    #          ca_rule_valid, smart_meter_flag, billed_flag, oa_config_flag) -> metrics
     slices = defaultdict(lambda: [0, 0, 0.0, 0, 0.0, 0.0])
-    matching_consumer_rows = []
-    paying_consumer_rows = []
-    ca_consumer_rows = []
-    outstanding_consumer_rows = []
     header = None
-    
+    out_files = {}
+    out_writers = {}
+
     try:
         with gzip.open(file_path, "rt", encoding="utf-8", errors="ignore") as f:
             reader = csv.reader(f)
             header = next(reader, None)
             if not header:
                 return (discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0, {})
-            
+
             # Map column indices safely
             col_map = {}
             for idx, col in enumerate(header):
                 col_map[col.strip().strip('"').upper()] = idx
-                
+
             opr_idx = col_map.get("OPR_FLG", col_map.get("OPR_FLAG", -1))
             load_idx = col_map.get("LOAD", -1)
+            load_unit_idx = col_map.get("LOAD_UNIT", -1)
             cyc_idx = col_map.get("BILL_CYC_CD", col_map.get("BILL_CYC", -1))
             pay_idx = col_map.get("TOTAL_PAY_AMT", -1)
             ca_idx = col_map.get("CURRENT_ASSESSMENT", -1)
@@ -301,140 +552,178 @@ def process_file(args_tuple):
             tot_out_idx = col_map.get("TOTAL_OUTSTANDING", -1)
             st_idx = col_map.get("SUPPLY_TYPE", -1)
             cs_idx = col_map.get("CON_STATUS", -1)
-            
-            if -1 in (opr_idx, load_idx, cyc_idx, pay_idx):
+            lbd_idx = col_map.get("LAST_BILL_DATE", -1)
+            mtr_cfg_idx = col_map.get("MTR_CONFIG_TY_CD", -1)
+            cmpresys_idx = col_map.get("CMPRESYS_CODE", -1)
+
+            if -1 in (opr_idx, load_idx, load_unit_idx, pay_idx):
                 return (discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0, {})
+
+            if dossiers_dir:
+                os.makedirs(dossiers_dir, exist_ok=True)
+                extended_header = [
+                    "DISCOM_MAPPED", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE_MAPPED",
+                    "DIVISION_NAME", "DISTRICT_MAPPED", "LOAD_RANGE",
+                    "LOAD_KW_CONVERTED", "TARIFF_CATEGORY", "BILL_CYC_CD_NORM",
+                    "INF_BILL_NORM", "CA_RULE_VALID", "SMART_METER_FLAG",
+                    "BILLED_FLAG", "PAID_FLAG", "OA_CONFIG_FLAG"
+                ] + header
+                for suffix in ("matching", "paying", "ca", "outstanding"):
+                    variant_path = os.path.join(dossiers_dir, f"{div_code}_{suffix}.csv.gz")
+                    out_f = gzip.open(variant_path, "wt", newline="", encoding="utf-8", compresslevel=5)
+                    w = csv.writer(out_f)
+                    w.writerow(extended_header)
+                    out_files[suffix] = out_f
+                    out_writers[suffix] = w
+
+            def _cell(parts_row, idx):
+                if idx == -1 or idx >= len(parts_row):
+                    return ""
+                return parts_row[idx].strip()
 
             for parts in reader:
                 total_rows += 1
-                if len(parts) > pay_idx:
-                    opr = parts[opr_idx].strip().upper()
-                    if opr == "Y":
-                        cyc = parts[cyc_idx].strip().upper()
-                        # Condition: Strictly MRI or HV
-                        if cyc in ("MRI", "HV"):
-                            try:
-                                load_val = float(parts[load_idx].strip())
-                            except (ValueError, TypeError):
-                                load_val = 0.0
-                                
-                            # Condition: LOAD >= 5
-                            if load_val >= 5.0:
-                                total_consumers += 1
-                                
-                                # Slicing dimensions
-                                st_val = parts[st_idx].strip().upper() if (st_idx != -1 and len(parts) > st_idx and parts[st_idx].strip()) else "OTHER"
-                                cs_val = parts[cs_idx].strip().upper() if (cs_idx != -1 and len(parts) > cs_idx and parts[cs_idx].strip()) else "IN SERVICE"
-                                load_cat = get_load_category(load_val)
-                                slice_key = (st_val, load_cat, cs_val)
-                                
-                                # Paid Amount
-                                p_amt = 0.0
-                                is_paying = 0
-                                p_str = parts[pay_idx].strip()
-                                if p_str:
-                                    try:
-                                        p_amt = float(p_str)
-                                        total_paid_amt += p_amt
-                                        if p_amt > 0:
-                                            paying_consumers += 1
-                                            is_paying = 1
-                                    except (ValueError, TypeError):
-                                        p_amt = 0.0
-                                
-                                # Current Assessment: Normal bills only (INF_BILL == 'N') & 0 <= CA <= LOAD * 10000
-                                is_ca_valid = 0
-                                ca_amt = 0.0
-                                if inf_idx != -1 and len(parts) > inf_idx:
-                                    inf = parts[inf_idx].strip().upper()
-                                    if inf == "N" and ca_idx != -1 and len(parts) > ca_idx:
-                                        ca_str = parts[ca_idx].strip()
-                                        if ca_str:
-                                            try:
-                                                c_val = float(ca_str)
-                                                max_ca = load_val * rate_per_kw
-                                                if 0.0 <= c_val <= max_ca:
-                                                    total_ca_amt += c_val
-                                                    ca_consumers += 1
-                                                    is_ca_valid = 1
-                                                    ca_amt = c_val
-                                            except (ValueError, TypeError):
-                                                ca_amt = 0.0
-                                            
-                                # Total Outstanding
-                                tot_amt = 0.0
-                                if tot_out_idx != -1 and len(parts) > tot_out_idx:
-                                    tot_str = parts[tot_out_idx].strip()
-                                    if tot_str:
-                                        try:
-                                            tot_amt = float(tot_str)
-                                            total_outstanding_amt += tot_amt
-                                        except (ValueError, TypeError):
-                                            tot_amt = 0.0
+                if len(parts) <= max(opr_idx, load_idx, load_unit_idx):
+                    continue
 
-                                # Update Slice
-                                s_row = slices[slice_key]
-                                s_row[0] += 1
-                                s_row[1] += is_paying
-                                s_row[2] += p_amt
-                                s_row[3] += is_ca_valid
-                                s_row[4] += ca_amt
-                                s_row[5] += tot_amt
-                                
-                                # Save full row + hierarchy attributes for superset dossier
-                                hierarchy_prefix = [
-                                    div_info["discom"],
-                                    div_info["zone"],
-                                    div_info["circle"],
-                                    div_code,
-                                    div_info["division_name"],
-                                    div_info["district"],
-                                    load_cat
-                                ]
-                                full_row = hierarchy_prefix + parts
-                                matching_consumer_rows.append(full_row)
-                                if is_paying:
-                                    paying_consumer_rows.append(full_row)
-                                if is_ca_valid:
-                                    ca_consumer_rows.append(full_row)
-                                if tot_amt > 0.0:
-                                    outstanding_consumer_rows.append(full_row)
+                if _cell(parts, opr_idx).upper() != "Y":
+                    continue
 
-        # Write division consumer dossiers (matching, paying, ca, outstanding) for strict 1:1 parity
+                load_kw, load_range = convert_load_kw_and_range(
+                    _cell(parts, load_idx),
+                    _cell(parts, load_unit_idx)
+                )
+                if load_kw is None or load_kw < 5:
+                    continue
+
+                total_consumers += 1
+
+                # Authentic & derived slicing dimensions (Rule #4: '-' when genuinely absent)
+                raw_st = _cell(parts, st_idx).upper()
+                st_val = raw_st if raw_st else "-"
+                tariff_cat = derive_tariff_category(raw_st)
+
+                raw_cs = _cell(parts, cs_idx).upper()
+                cs_val = raw_cs if raw_cs else "-"
+
+                raw_cyc = _cell(parts, cyc_idx).upper()
+                cyc_val = raw_cyc if raw_cyc else "-"
+
+                raw_inf = _cell(parts, inf_idx).upper()
+                inf_val = raw_inf if raw_inf else "-"
+
+                smart_meter_flag = derive_smart_meter_flag(_cell(parts, cmpresys_idx))
+                billed_flag = derive_billed_flag(_cell(parts, lbd_idx), file_month, file_year)
+                oa_config_flag = derive_oa_config(_cell(parts, mtr_cfg_idx))
+
+                # Paid Amount & Paid Flag
+                p_str = _cell(parts, pay_idx)
+                p_amt = 0.0
+                if p_str:
+                    try:
+                        p_amt = float(p_str)
+                    except (ValueError, TypeError):
+                        p_amt = 0.0
+                paid_flag = derive_paid_flag(p_str)
+                is_paying = 1 if paid_flag == "Paid" else 0
+                total_paid_amt += p_amt
+                paying_consumers += is_paying
+
+                # Current Assessment & CA Rule (0 <= CA <= LOAD_KW * rate_per_kw)
+                ca_str = _cell(parts, ca_idx)
+                has_ca_num = 0
+                ca_amt = 0.0
+                ca_rule_valid = "NO"
+                if ca_str:
+                    try:
+                        c_val = float(ca_str)
+                        has_ca_num = 1
+                        ca_amt = c_val
+                        max_ca = load_kw * rate_per_kw
+                        if 0.0 <= c_val <= max_ca:
+                            ca_rule_valid = "YES"
+                    except (ValueError, TypeError):
+                        has_ca_num = 0
+                        ca_amt = 0.0
+                        ca_rule_valid = "NO"
+                ca_consumers += has_ca_num
+                total_ca_amt += ca_amt
+
+                # Total Outstanding
+                tot_str = _cell(parts, tot_out_idx)
+                tot_amt = 0.0
+                if tot_str:
+                    try:
+                        tot_amt = float(tot_str)
+                        total_outstanding_amt += tot_amt
+                    except (ValueError, TypeError):
+                        tot_amt = 0.0
+
+                slice_key = (
+                    st_val, load_range, cs_val, cyc_val, inf_val,
+                    ca_rule_valid, smart_meter_flag, billed_flag, oa_config_flag
+                )
+                s_row = slices[slice_key]
+                s_row[0] += 1
+                s_row[1] += is_paying
+                s_row[2] += p_amt
+                s_row[3] += has_ca_num
+                s_row[4] += ca_amt
+                s_row[5] += tot_amt
+
+                if out_writers:
+                    full_row = [
+                        div_info["discom"],
+                        div_info["zone"],
+                        div_info["circle"],
+                        div_code,
+                        div_info["division_name"],
+                        div_info["district"],
+                        load_range,
+                        load_kw,
+                        tariff_cat,
+                        cyc_val,
+                        inf_val,
+                        ca_rule_valid,
+                        smart_meter_flag,
+                        billed_flag,
+                        paid_flag,
+                        oa_config_flag,
+                    ] + parts
+                    out_writers["matching"].writerow(full_row)
+                    if is_paying:
+                        out_writers["paying"].writerow(full_row)
+                    if has_ca_num:
+                        out_writers["ca"].writerow(full_row)
+                    if tot_amt > 0.0:
+                        out_writers["outstanding"].writerow(full_row)
+
+        for out_f in out_files.values():
+            out_f.close()
+        out_files.clear()
+
         if dossiers_dir and header:
-            os.makedirs(dossiers_dir, exist_ok=True)
-            extended_header = [
-                "DISCOM_MAPPED", "ZONE_NAME", "CIRCLE_NAME", "DIV_CODE_MAPPED", 
-                "DIVISION_NAME", "DISTRICT_MAPPED", "LOAD_CATEGORY_MAPPED"
-            ] + header
-            variants = {
-                "matching": matching_consumer_rows,
-                "paying": paying_consumer_rows,
-                "ca": ca_consumer_rows,
-                "outstanding": outstanding_consumer_rows,
-            }
-            for suffix, rows_list in variants.items():
-                variant_path = os.path.join(dossiers_dir, f"{div_code}_{suffix}.csv.gz")
-                with gzip.open(variant_path, "wt", newline="", encoding="utf-8", compresslevel=5) as out_f:
-                    writer = csv.writer(out_f)
-                    writer.writerow(extended_header)
-                    if rows_list:
-                        writer.writerows(rows_list)
             matching_path = os.path.join(dossiers_dir, f"{div_code}_matching.csv.gz")
             consumers_path = os.path.join(dossiers_dir, f"{div_code}_consumers.csv.gz")
-            shutil.copy2(matching_path, consumers_path)
+            if os.path.exists(matching_path):
+                shutil.copy2(matching_path, consumers_path)
 
     except Exception as e:
+        for out_f in out_files.values():
+            try:
+                out_f.close()
+            except Exception:
+                pass
         print(f"Error processing {file_name}: {e}", file=sys.stderr)
         return (discom, div_code, file_name, 0, 0, 0, 0.0, 0, 0.0, 0.0, {})
 
     plain_slices = dict(slices)
-    return (discom, div_code, file_name, total_rows, total_consumers, 
-            paying_consumers, total_paid_amt, ca_consumers, total_ca_amt, 
+    return (discom, div_code, file_name, total_rows, total_consumers,
+            paying_consumers, total_paid_amt, ca_consumers, total_ca_amt,
             total_outstanding_amt, plain_slices)
 
 def main():
-    parser = argparse.ArgumentParser(description="UPPCL Master Billing MRI & HV Analysis with Superset Dossiers")
+    parser = argparse.ArgumentParser(description="UPPCL Master Billing Analysis (OPR_FLG=Y, LOAD>=5KW) with Derived Filters & Superset Dossiers")
     parser.add_argument("--input-dir", default=None, help="Directory containing DISCOM folders (if omitted, user is asked to choose the folder)")
     parser.add_argument("--output-dir", default="output", help="Directory where summary CSV files will be stored (default: output)")
     parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_FILE, help="Path to UPPCL Division Code Mapping.xlsx")
@@ -466,8 +755,8 @@ def main():
     div_mapping, evaluators = load_division_mapping(args.mapping_file)
 
     print(f"Scanning base directory: {input_dir}")
-    print("Filter: OPR_FLG == 'Y', LOAD >= 5, BILL_CYC_CD in ('MRI', 'HV')")
-    print(f"Assessment Filter: INF_BILL == 'N' (Normal bills), 0 <= CURRENT_ASSESSMENT <= LOAD * Rs. {args.rate_per_kw:,.2f}/Month")
+    print("Criteria: OPR_FLG == 'Y', Converted LOAD >= 5 KW (CEIL + KW*1.0 / KVA*0.9 / BHP*0.746)")
+    print(f"Filter Dimensions: Admin Hierarchy, Load Range, Supply Type, Con Status, BILL_CYC_CD, INF_BILL, CA Rule (0 <= CA <= LOAD_KW * Rs. {args.rate_per_kw:,.2f}/Month), Smart Meter, Billed Flag, OA Config")
     print(f"Consumer Dossiers Directory: {os.path.abspath(dossiers_dir)}")
     
     all_files = []
@@ -501,6 +790,18 @@ def main():
     division_records = []
     granular_records = []
     
+    # Infer master month/year for Billed Flag evaluation
+    master_month, master_year = "", ""
+    for f in all_files:
+        m_f, y_f = infer_file_month_year(os.path.basename(f), input_dir)
+        if m_f and y_f:
+            master_month, master_year = m_f, y_f
+            break
+    if master_month and master_year:
+        print(f"Master Billing Period (for Billed Flag): {master_month}/{master_year}")
+    else:
+        print("[Warning] Could not infer Master Month/Year from filenames or folder; Billed Flag will default to 'Unbilled'.", file=sys.stderr)
+
     # Build task args with division mapping info and evaluated fallbacks
     task_args = []
     for f in all_files:
@@ -508,7 +809,7 @@ def main():
         dcode = parse_division_code(fname)
         discom_folder = os.path.basename(os.path.dirname(f))
         dinfo = resolve_division_info(dcode, discom_folder, div_mapping, evaluators)
-        task_args.append((f, args.rate_per_kw, dossiers_dir, dinfo))
+        task_args.append((f, args.rate_per_kw, dossiers_dir, dinfo, master_month, master_year))
     
     processed = 0
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
@@ -546,7 +847,8 @@ def main():
                 "total_outstanding": round(tot_out_amt, 2)
             })
             
-            for (st_val, load_cat, cs_val), s_vals in file_slices.items():
+            for (st_val, load_range, cs_val, cyc_val, inf_val,
+                 ca_rule_valid, smart_meter_flag, billed_flag, oa_config_flag), s_vals in file_slices.items():
                 granular_records.append({
                     "discom": actual_discom,
                     "zone": div_info["zone"],
@@ -555,8 +857,14 @@ def main():
                     "division_name": div_info["division_name"],
                     "district": div_info["district"],
                     "supply_type": st_val,
-                    "load_category": load_cat,
+                    "load_category": load_range,
                     "con_status": cs_val,
+                    "bill_cyc_cd": cyc_val,
+                    "inf_bill": inf_val,
+                    "ca_rule_valid": ca_rule_valid,
+                    "smart_meter_flag": smart_meter_flag,
+                    "billed_flag": billed_flag,
+                    "oa_config_flag": oa_config_flag,
                     "matching_consumers": s_vals[0],
                     "paying_consumers": s_vals[1],
                     "total_paid_amt": round(s_vals[2], 2),
@@ -687,13 +995,18 @@ def main():
     print(f"[Saved] Division Summary CSV: {os.path.abspath(div_csv_path)}")
 
     # 3. Save Multi-Dimensional Granular Dataset
-    granular_records.sort(key=lambda x: (x["discom"], x["zone"], x["circle"], x["division_code"], x["supply_type"]))
+    granular_records.sort(key=lambda x: (
+        x["discom"], x["zone"], x["circle"], x["division_code"],
+        x["supply_type"], x["load_category"], x["bill_cyc_cd"], x["inf_bill"]
+    ))
     gran_csv_path = os.path.join(args.output_dir, "mri_hv_granular_092026.csv")
     with open(gran_csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=[
             "discom", "zone", "circle", "division_code", "division_name", "district",
-            "supply_type", "load_category", "con_status", "matching_consumers", 
-            "paying_consumers", "total_paid_amt", "ca_consumers", "current_assessment", "total_outstanding"
+            "supply_type", "load_category", "con_status", "bill_cyc_cd", "inf_bill",
+            "ca_rule_valid", "smart_meter_flag", "billed_flag", "oa_config_flag",
+            "matching_consumers", "paying_consumers", "total_paid_amt",
+            "ca_consumers", "current_assessment", "total_outstanding"
         ])
         writer.writeheader()
         writer.writerows(granular_records)
@@ -721,14 +1034,6 @@ def main():
     with open(meta_path, "w", encoding="utf-8") as mf:
         json.dump(metadata, mf, indent=2)
     print(f"[Saved] Run Metadata: {os.path.abspath(meta_path)} ({period_label})")
-
-
-MONTH_ABBR_MAP = {
-    "JAN": ("January", "01"), "FEB": ("February", "02"), "MAR": ("March", "03"),
-    "APR": ("April", "04"), "MAY": ("May", "05"), "JUN": ("June", "06"),
-    "JUL": ("July", "07"), "AUG": ("August", "08"), "SEP": ("September", "09"),
-    "OCT": ("October", "10"), "NOV": ("November", "11"), "DEC": ("December", "12"),
-}
 
 
 def infer_billing_period(division_records, input_dir: str):
@@ -761,11 +1066,7 @@ def build_consolidated_dossiers(dossiers_dir, division_records):
     print("\nGenerating consolidated DISCOM, Load Category, and Statewide superset dossiers...")
     div_to_discom = {r["division_code"]: r["discom"] for r in division_records if r.get("discom") != "TOTAL"}
     discoms = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
-    load_slugs = {
-        "5 to 9 kW": "5_to_9_kW",
-        "Above 9 to 50 kW": "Above_9_to_50_kW",
-        "Above 50 kW": "Above_50_kW",
-    }
+    load_slugs = LOAD_RANGE_SLUGS
     variants = ["matching", "paying", "ca", "outstanding"]
 
     for suffix in variants:
