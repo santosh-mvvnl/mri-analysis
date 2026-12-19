@@ -150,27 +150,40 @@ Implement omnidirectional cascading filters without compromising performance on 
 - **Root-Cause Bottleneck Resolution:** Fix the actual performance bottlenecks instead of disabling omnidirectional cascading or changing the expected filtering behavior. Report the measured results and any remaining limitations.
 - **Mandatory acceptance criterion:** Filters maintain sub-second responsiveness with full omnidirectional cascading, strict 1:1 count parity, and zero degradation as dataset volumes scale.
 
-### 13. Standalone CMD Execution and File Naming Convention
-1. Whenever a Python script (`.py`) is created for independent execution through Windows CMD, it **must have `_standalone` as a suffix in its filename** for easy identification.
-2. The naming convention shall be:
+### 13. Standalone CMD Execution, Portability and Export Functionality
+
+1. Whenever a Python script (`.py`) is created for independent execution through Windows CMD, its filename **must have `_standalone` as a suffix** for easy identification.
+2. Naming convention:
    - Standard project file: `billing_analysis.py`
-   - Standalone executable file: `billing_analysis_standalone.py`
-3. Every `_standalone.py` file must be self-contained and independently executable without relying on the original project's directory structure, working directory, or execution environment.
+   - Standalone file: `billing_analysis_standalone.py`
+3. Every `_standalone.py` file must be self-contained, portable and independently executable without relying on the original project's directory structure or working directory.
 4. The standalone script must:
-   - Include all required imports, configurations, initialization, and processing logic.
-   - Handle file paths dynamically or allow the user to specify input/output paths.
-   - Avoid dependencies on project-specific modules unless those dependencies are separately packaged or made available.
-   - Check required Python libraries and provide meaningful error messages if dependencies are missing.
-   - Be capable of being copied to another folder or computer and executed independently, subject to the availability of its required dependencies and input files.
-5. Provide a Windows CMD execution example:
+   - Include all required imports, configurations and processing logic.
+   - Resolve input/output paths dynamically or allow the user to specify paths.
+   - Avoid dependencies on project-specific modules unless separately packaged.
+   - Check required dependencies and display meaningful error messages.
+   - Run independently when copied to another folder or computer, subject to the availability of required dependencies and input files.
+5. **Mandatory Export Functionality:** Every standalone script performing data analysis, processing, reconciliation or reporting must provide the capability to export both:
+   - **Summary Files:** Aggregated results, KPIs, calculations, analysis summaries and other relevant consolidated outputs.
+   - **List Files:** Detailed record-level data supporting the summaries, including filtered records, exception records, transaction-level details and other relevant data lists.
+6. Export requirements:
+   - Provide Excel (`.xlsx`) as the preferred export format.
+   - Support CSV (`.csv`) wherever appropriate, particularly for large datasets.
+   - Export summary and detailed list data into separate, clearly named files or separate worksheets in an Excel workbook, as appropriate.
+   - Ensure that exported records correspond exactly to the filters and selection criteria applied in the analysis.
+   - Include meaningful column headings and appropriate Indian number formatting wherever applicable.
+   - Save exports in a configurable output directory, defaulting to an `output` folder alongside the standalone script.
+   - Create the output directory automatically if it does not exist.
+   - Display the export file locations and completion status after successful execution.
+7. The standalone script must be executable directly through Windows CMD, for example:
 
    `python billing_analysis_standalone.py`
 
-6. Whenever a standalone version is requested or generated, retain the original project file and create a separate `_standalone.py` version rather than overwriting the original file.
+8. Whenever a standalone version is requested, create a separate `_standalone.py` file without overwriting the original project file.
 
-**Objective:** Ensure that all independently executable Python scripts are consistently named, easily recognizable, portable, and runnable directly through Windows CMD.
+**Objective:** Every standalone analytical script must be portable, independently executable and capable of generating both consolidated summary outputs and corresponding detailed record-level export files.
 
-This naming convention will make it clear which files are intended for standalone execution and which belong to the main project.
+**Key addition:** A standalone analytical script should not merely display results on screen. It must also generate downloadable/exportable summary and detailed list files so that the output can be independently reviewed and reused.
 
 ### 14. DuckDB for Analytical Workloads
 For projects involving large datasets, CSV files, Excel files, Parquet files, billing data, or other structured data, **prefer DuckDB as the analytical database and SQL query engine** wherever appropriate.

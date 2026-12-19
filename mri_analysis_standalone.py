@@ -79,7 +79,7 @@ DISCOMS: List[str] = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 DEFAULT_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
 DEFAULT_RATE_PER_KW = 10000.0
 DEFAULT_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_cache")
-DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mri_output")
+DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 PLAIN_CSV_MAX_ROWS = 200_000
 EXCEL_MAX_ROWS = 1_048_575
 
@@ -1743,6 +1743,140 @@ def _resolve_cli_columns(spec: str, parquet_path: str) -> Optional[List[str]]:
     return [c.strip().upper() for c in spec.split(",") if c.strip().upper() in avail]
 
 
+def generate_summary_workbook(
+    kpi: Dict[str, Any],
+    summary_df: pd.DataFrame,
+    level_label: str,
+    period_label: str,
+    filters: Dict[str, List[str]],
+) -> bytes:
+    """
+    Generates a multi-sheet styled Excel (.xlsx) summary workbook with:
+      1. 'KPI Summary' worksheet (executive KPIs, active scope & filter metadata)
+      2. '<Level> Summary' worksheet (hierarchy summary with subtotals & Grand Total)
+    Uses Indian number formatting (#,##,##0 / #,##,##0.00).
+    """
+    wb = openpyxl.Workbook()
+
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    sub_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    gt_fill = PatternFill(start_color="BAE6FD", end_color="BAE6FD", fill_type="solid")
+    thin_border = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+    center_align = Alignment(horizontal="center", vertical="center")
+    left_align = Alignment(horizontal="left", vertical="center")
+    right_align = Alignment(horizontal="right", vertical="center")
+
+    # Sheet 1: KPI Summary
+    ws_kpi = wb.active
+    ws_kpi.title = "KPI Summary"
+    ws_kpi.views.sheetView[0].showGridLines = True
+    kpi_rows = [
+        ("Billing Period", str(period_label)),
+        ("Summary Level", str(level_label)),
+        ("Active Filters", json.dumps(filters) if filters else "ALL (Unfiltered)"),
+        ("Total Consumers (Distinct DISCOM+ACCT_ID)", int(kpi.get("total_consumers", 0))),
+        ("Total Rows in Scope", int(kpi.get("total_rows", 0))),
+        ("Billed Consumers", int(kpi.get("billed_consumers", 0))),
+        ("Unbilled Consumers", int(kpi.get("unbilled_consumers", 0))),
+        ("Billing %", float(kpi.get("billing_ratio", 0.0))),
+        ("Sold Units (MU)", float(kpi.get("sold_units_mu", 0.0))),
+        ("Sold Units (kWh)", float(kpi.get("sold_units_kwh", 0.0))),
+        ("Current Assessment (₹)", float(kpi.get("current_assessment", 0.0))),
+        ("CA Excl. Subsidy (₹)", float(kpi.get("ca_ex_subs", 0.0))),
+        ("CA Accounts (Numeric)", int(kpi.get("ca_consumers", 0))),
+        ("Paying Consumers (Distinct)", int(kpi.get("payment_count", 0))),
+        ("Total Payment Realization (₹)", float(kpi.get("payment_amount", 0.0))),
+        ("Total Outstanding Dues (₹)", float(kpi.get("total_outstanding", 0.0))),
+        ("Outstanding Accounts (> 0)", int(kpi.get("outstanding_consumers", 0))),
+        ("Generated At", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    ]
+    ws_kpi.append(["Metric / Attribute", "Value"])
+    for c_i in (1, 2):
+        cell = ws_kpi.cell(row=1, column=c_i)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = center_align
+        cell.border = thin_border
+    for r_i, (k_label, k_val) in enumerate(kpi_rows, start=2):
+        ws_kpi.append([k_label, k_val])
+        c1 = ws_kpi.cell(row=r_i, column=1)
+        c2 = ws_kpi.cell(row=r_i, column=2)
+        c1.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+        c1.alignment = left_align
+        c1.border = thin_border
+        c2.font = Font(name="Calibri", size=10, color="1E293B")
+        c2.border = thin_border
+        if isinstance(k_val, int):
+            c2.alignment = right_align
+            c2.number_format = "#,##,##0"
+        elif isinstance(k_val, float):
+            c2.alignment = right_align
+            c2.number_format = "#,##,##0.00"
+        else:
+            c2.alignment = left_align
+    ws_kpi.column_dimensions["A"].width = 44
+    ws_kpi.column_dimensions["B"].width = 48
+    ws_kpi.freeze_panes = "A2"
+
+    # Sheet 2: Hierarchy Summary
+    if not summary_df.empty:
+        clean_df = summary_df[[c for c in summary_df.columns if not str(c).startswith("_")]].copy()
+        ws_title = re.sub(r'[\\/*?:\[\]]+', "_", f"{level_label} Summary").strip()[:31] or "Summary"
+        ws = wb.create_sheet(title=ws_title)
+        ws.views.sheetView[0].showGridLines = True
+        cols = list(clean_df.columns)
+        ws.append(cols)
+        for col_idx in range(1, len(cols) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = center_align
+            cell.border = thin_border
+        for row_idx, row_data in enumerate(clean_df.itertuples(index=False), start=2):
+            row_list = list(row_data)
+            ws.append(row_list)
+            row_str = " ".join(str(x) for x in row_list)
+            is_gt = "GRAND TOTAL" in row_str
+            is_sub = (not is_gt) and ("Subtotal (" in row_str)
+            for col_idx, val in enumerate(row_list, start=1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                cell.border = thin_border
+                if is_gt:
+                    cell.fill = gt_fill
+                    cell.font = Font(name="Calibri", size=10, bold=True, color="0369A1")
+                elif is_sub:
+                    cell.fill = sub_fill
+                    cell.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+                else:
+                    cell.font = Font(name="Calibri", size=10, color="1E293B")
+                if isinstance(val, (int, np.integer)):
+                    cell.alignment = right_align
+                    cell.number_format = "#,##,##0"
+                elif isinstance(val, (float, np.floating)):
+                    cell.alignment = right_align
+                    cell.number_format = "#,##,##0.00"
+                else:
+                    cell.alignment = left_align
+        for col_idx, col_name in enumerate(cols, start=1):
+            max_len = max(len(str(col_name)), 12)
+            for r_i in range(2, min(len(clean_df) + 2, 100)):
+                v = ws.cell(row=r_i, column=col_idx).value
+                if v is not None:
+                    max_len = max(max_len, len(str(v)))
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(42, max_len + 3)
+        ws.freeze_panes = "A2"
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 def main(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
         description="UPPCL MRI Analysis (Standalone) — Self-Contained DuckDB Engine (Summary & 1:1 Filtered List Export)"
@@ -1763,9 +1897,11 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument("--cohort", choices=["all", "billed", "unbilled", "paid", "unpaid", "ca", "ca_valid", "outstanding"], default="all")
     parser.add_argument("--search", default="", help="Optional free-text search term for list export")
     parser.add_argument("--columns", default="all", help="Column preset (executive|billing|technical|all) or comma-separated column names")
-    parser.add_argument("--export-summary", action="store_true", help="Export hierarchy summary as .xlsx and .csv")
-    parser.add_argument("--export-list", action="store_true", help="Export exact filtered consumer list")
-    parser.add_argument("--format", choices=["csv", "csv.gz", "xlsx"], default="csv", help="Consumer list export format")
+    parser.add_argument("--export-summary", dest="export_summary", action="store_true", default=True, help="Export summary Excel (.xlsx) & CSV (enabled by default per Rule #13)")
+    parser.add_argument("--no-export-summary", dest="export_summary", action="store_false", help="Disable automatic summary export")
+    parser.add_argument("--export-list", dest="export_list", action="store_true", default=True, help="Export exact filtered consumer list (enabled by default per Rule #13)")
+    parser.add_argument("--no-export-list", dest="export_list", action="store_false", help="Disable automatic consumer list export")
+    parser.add_argument("--format", choices=["auto", "xlsx", "csv", "csv.gz"], default="auto", help="List export format: auto prefers .xlsx up to Excel limit, else .csv (default: auto)")
     parser.add_argument("--rebuild-cache", action="store_true", help="Force re-extraction from source CSV.GZ files")
     args = parser.parse_args(argv)
 
@@ -1832,27 +1968,68 @@ def main(argv: Optional[List[str]] = None):
         print(summary_df[disp_cols].to_string(index=False))
         print("=" * 90)
 
-    # 3. Optional Exports
-    os.makedirs(args.output_dir, exist_ok=True)
+    # 3. Mandatory Automatic Exports (Summary + Detailed List) to configurable output/ directory (Rule #13)
+    out_dir = os.path.abspath(args.output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    exported_files: List[Tuple[str, str, int]] = []
+
     if args.export_summary and not summary_df.empty:
-        clean_sum = summary_df[[c for c in summary_df.columns if not c.startswith("_")]]
-        sum_csv = os.path.join(args.output_dir, f"mri_summary_{args.level}_{period_tag}.csv")
-        sum_xlsx = os.path.join(args.output_dir, f"mri_summary_{args.level}_{period_tag}.xlsx")
-        clean_sum.to_csv(sum_csv, index=False, encoding="utf-8")
+        clean_sum = summary_df[[c for c in summary_df.columns if not str(c).startswith("_")]]
+        sum_xlsx = os.path.join(out_dir, f"mri_summary_{args.level}_{period_tag}.xlsx")
+        sum_csv = os.path.join(out_dir, f"mri_summary_{args.level}_{period_tag}.csv")
         with open(sum_xlsx, "wb") as xf:
-            xf.write(generate_excel_export(clean_sum, sheet_title=f"{args.level.title()} Summary"))
-        print(f"[Saved] Summary CSV  : {sum_csv}")
-        print(f"[Saved] Summary XLSX : {sum_xlsx}")
+            xf.write(generate_summary_workbook(
+                kpi=kpi,
+                summary_df=summary_df,
+                level_label=args.level.title(),
+                period_label=meta.get("billing_month_label", period_tag),
+                filters=filters,
+            ))
+        clean_sum.to_csv(sum_csv, index=False, encoding="utf-8")
+        exported_files.append(("Summary Workbook (XLSX)", sum_xlsx, len(clean_sum)))
+        exported_files.append(("Summary Table (CSV)", sum_csv, len(clean_sum)))
 
     if args.export_list:
         sel_cols = _resolve_cli_columns(args.columns, parquet_path)
-        ext = args.format
-        out_file = os.path.join(args.output_dir, f"mri_consumers_{args.cohort}_{period_tag}.{ext}")
+        cohort_expected = int(kpi.get("total_rows", 0))
+        if args.cohort == "billed":
+            cohort_expected = int(kpi.get("billed_consumers", 0))
+        elif args.cohort == "unbilled":
+            cohort_expected = int(kpi.get("unbilled_consumers", 0))
+        elif args.cohort in ("paid", "paying"):
+            cohort_expected = int(kpi.get("payment_count", 0))
+        elif args.cohort == "ca":
+            cohort_expected = int(kpi.get("ca_consumers", 0))
+        elif args.cohort in ("outstanding", "dues"):
+            cohort_expected = int(kpi.get("outstanding_consumers", 0))
+
+        chosen_fmt = args.format
+        if chosen_fmt == "auto":
+            if cohort_expected <= EXCEL_MAX_ROWS:
+                chosen_fmt = "xlsx"
+            else:
+                chosen_fmt = "csv"
+                print(
+                    f"[Notice] Filtered list has {format_in(cohort_expected)} rows (> Excel limit {format_in(EXCEL_MAX_ROWS)}); "
+                    "automatically exporting detailed list as CSV (.csv)."
+                )
+
+        out_file = os.path.join(out_dir, f"mri_consumers_{args.cohort}_{period_tag}.{chosen_fmt}")
         path_out, written = export_list_to_file(
             parquet_path, out_file, filters=filters, cohort=args.cohort,
-            search_term=args.search, columns=sel_cols, fmt=args.format
+            search_term=args.search, columns=sel_cols, fmt=chosen_fmt
         )
-        print(f"[Saved] Consumer List: {path_out} ({format_in(written)} rows)")
+        exported_files.append((f"Detailed Consumer List ({chosen_fmt.upper()})", path_out, written))
+
+    print("\n" + "-" * 90)
+    print(f"EXPORT COMPLETION STATUS — Output Directory: {out_dir}")
+    print("-" * 90)
+    if exported_files:
+        for label_txt, fpath, row_cnt in exported_files:
+            print(f"  [OK] {label_txt:<34}: {fpath} ({format_in(row_cnt)} rows)")
+    else:
+        print("  [Skipped] All exports disabled via CLI flags.")
+    print("-" * 90)
 
 
 if __name__ == "__main__":

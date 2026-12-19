@@ -49,18 +49,20 @@ python -m streamlit run dashboard.py
 ```
 
 ### 2. Standalone CLI Usage (`mri_analysis_standalone.py` — Zero Dependent Files Needed)
-```powershell
-# Extract raw master folder -> Parquet + export DISCOM summary (.xlsx & .csv)
-python mri_analysis_standalone.py --input-dir "D:\Master Data\112026" --level discom --export-summary
+By default (Rule #13), running `mri_analysis_standalone.py` **automatically exports both Summary Files** (`KPI Summary` + `<Level> Summary` in `.xlsx` plus `.csv`) **and detailed List Files** (`.xlsx` up to `10,48,575` rows, auto-fallback to `.csv` above Excel's limit) into an auto-created `output/` folder alongside the script.
 
-# Query cached Parquet with multiple filters and export exact matching consumer list
+```powershell
+# Extract raw master folder -> Parquet + automatic Summary (.xlsx/.csv) & List export in output\
+python mri_analysis_standalone.py --input-dir "D:\Master Data\112026" --level discom
+
+# Query cached Parquet with multiple filters (exports Summary .xlsx/.csv + List .xlsx automatically)
 python mri_analysis_standalone.py --parquet "data_cache\112026_mri_dataset.parquet" `
   --filter DISCOM=PVVNL --filter BILL_CYC_CD=MRI,HV --filter CA_RULE_VALID=YES `
-  --cohort billed --level division --subtotals --export-summary --export-list --format csv
+  --cohort billed --level division --subtotals
 
 # Fast bootstrap Parquet from an existing consolidated dossier CSV.GZ
 python mri_analysis_standalone.py --bootstrap-csv "output\consumer_dossiers\ALL_UP_matching.csv.gz" `
-  --month 11 --year 2026 --level discom --export-summary
+  --month 11 --year 2026 --level discom
 
 # Interactive folder picker (if no source flags provided)
 python mri_analysis_standalone.py
