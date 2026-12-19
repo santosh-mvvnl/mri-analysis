@@ -43,8 +43,10 @@ from mri_analysis import (
     FILTER_DIMENSIONS,
     MONTH_NAMES,
     PLAIN_CSV_MAX_ROWS,
+    STYLED_EXCEL_MAX_ROWS,
     build_parquet_from_dossier_csv,
     build_parquet_from_master_dir,
+    export_excel_streaming,
     format_currency_dual,
     format_in,
     generate_excel_export,
@@ -1401,14 +1403,23 @@ with ex3:
     elif total_matching_rows > EXCEL_MAX_ROWS:
         st.caption(f"⚠️ {format_in(total_matching_rows)} rows exceeds Excel's 10,48,575-row limit. Use CSV or CSV.GZ.")
     elif st.button(f"📥 Prepare Excel (.xlsx) [{format_in(total_matching_rows)} Rows]", use_container_width=True):
-        with st.spinner("Generating styled Excel workbook via DuckDB..."):
-            x_df, _ = query_consumer_page(
-                active_parquet, filters=active_filters, cohort=curr_cohort,
-                search_term=search_term, columns=exp_cols, offset=0, limit=EXCEL_MAX_ROWS,
-            )
-            x_bytes = generate_excel_export(x_df, sheet_title="Consumer Details")
+        if total_matching_rows <= STYLED_EXCEL_MAX_ROWS:
+            with st.spinner("Generating styled Excel workbook via DuckDB..."):
+                x_df, _ = query_consumer_page(
+                    active_parquet, filters=active_filters, cohort=curr_cohort,
+                    search_term=search_term, columns=exp_cols, offset=0, limit=STYLED_EXCEL_MAX_ROWS,
+                )
+                x_bytes = generate_excel_export(x_df, sheet_title="Consumer Details")
+                x_rows = len(x_df)
+        else:
+            with st.spinner(f"Streaming {format_in(total_matching_rows)} rows to Excel (write_only=True, Rule 13.9)..."):
+                x_bytes, x_rows, _ = export_excel_streaming(
+                    active_parquet, output_path=None, filters=active_filters,
+                    cohort=curr_cohort, search_term=search_term, columns=exp_cols,
+                    sheet_title="Consumer Details",
+                )
         st.download_button(
-            f"💾 Save Excel ({format_in(len(x_df))} Rows)",
+            f"💾 Save Excel ({format_in(x_rows)} Rows)",
             data=x_bytes,
             file_name=f"MRI_Records_{curr_cohort}_{meta.get('billing_period_code', 'period')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -49,7 +49,11 @@ python -m streamlit run dashboard.py
 ```
 
 ### 2. Standalone CLI Usage (`mri_analysis_standalone.py` — Zero Dependent Files Needed)
-By default (Rule #13), running `mri_analysis_standalone.py` **automatically exports both Summary Files** (`KPI Summary` + `<Level> Summary` in `.xlsx` plus `.csv`) **and detailed List Files** (`.xlsx` up to `10,48,575` rows, auto-fallback to `.csv` above Excel's limit) into an auto-created `output/` folder alongside the script.
+By default (Rules **#13**, **#13.9**, and **#14**), `mri_analysis_standalone.py` uses **DuckDB** and **automatically exports both Summary Files** (`KPI Summary` + `<Level> Summary` in `.xlsx` plus `.csv`) **and detailed List Files** into an auto-created `output/` folder alongside the script:
+- **`--format auto` thresholds:** `AUTO_EXCEL_MAX_ROWS = 100,000` and `AUTO_EXCEL_MAX_CELLS = 5,000,000` (larger or wider lists automatically switch to high-speed native DuckDB `COPY` `.csv` with exact row/col/cell notice and instructions to force `--format xlsx`).
+- **Tiered Excel export:** Styled `openpyxl` workbook (Indian formatting, borders, subtotals) for `<= 10,000` rows (`STYLED_EXCEL_MAX_ROWS`); low-memory `write_only=True` streaming from DuckDB cursor (header styling only, XML illegal-control-char sanitization, progress every `50,000` rows) for larger lists up to `10,48,575` rows.
+- **Native DuckDB `COPY`:** Multi-threaded `COPY (SELECT ...) TO ... (FORMAT CSV, HEADER true[, COMPRESSION GZIP])` with safe fallback to streaming `csv.writer`.
+- **1:1 Parity & Timing:** Every export validates exact row count against SQL `COUNT(*)` (`[PARITY OK]` / `[PARITY MISMATCH]`) and displays elapsed export time.
 
 ```powershell
 # Extract raw master folder -> Parquet + automatic Summary (.xlsx/.csv) & List export in output\

@@ -152,7 +152,7 @@ Implement omnidirectional cascading filters without compromising performance on 
 
 ### 13. Standalone CMD Execution, Portability and Export Functionality
 
-1. Whenever a Python script (`.py`) is created for independent execution through Windows CMD, its filename **must have `_standalone` as a suffix** for easy identification.
+1. **Mandatory Standalone Script Per Project:** Every project **must mandatorily include a standalone Python script (`.py`)** capable of independent execution through Windows CMD, and its filename **must have `_standalone` as a suffix** for easy identification. (Do not wait for a separate user request to create it.)
 2. Naming convention:
    - Standard project file: `billing_analysis.py`
    - Standalone file: `billing_analysis_standalone.py`
@@ -179,31 +179,39 @@ Implement omnidirectional cascading filters without compromising performance on 
 
    `python billing_analysis_standalone.py`
 
-8. Whenever a standalone version is requested, create a separate `_standalone.py` file without overwriting the original project file.
+8. **Separate File & Ongoing Synchronization:** Always create the mandatory standalone script as a separate `_standalone.py` file without overwriting the original project file(s), and keep the `_standalone.py` file synchronized whenever core project logic, filters, rules, calculations, or export behavior are modified.
+9. **High-Performance Export Architecture for Large Datasets (Auto-Format Thresholds, Native DuckDB CSV & Streaming Excel):**
+   - **Row & Cell-Count Thresholds for `--format auto`:** Do not rely solely on Excel's technical row ceiling (`10,48,575` rows) to auto-select `.xlsx`. Define configurable practical thresholds (e.g., `AUTO_EXCEL_MAX_ROWS = 100_000` and `AUTO_EXCEL_MAX_CELLS = 5_000_000`) and automatically switch larger or wider detailed lists to `.csv`, printing a clear notice with exact row count, column count, cell count, and how to explicitly force `--format xlsx`.
+   - **Native DuckDB `COPY` for CSV/CSV.GZ Exports:** When writing plain `.csv` or `.csv.gz` list files to disk from DuckDB/Parquet sources, prefer multi-threaded native DuckDB `COPY (SELECT ...) TO '<path>' (FORMAT CSV, HEADER true[, COMPRESSION GZIP])` over single-threaded Python `csv.writer` loops. Use safe single-pass parameter escaping and fall back cleanly to streaming export if parameterized `COPY` is unsupported.
+   - **Tiered Excel (`.xlsx`) Export — Styled vs. Streaming `write_only=True`:**
+     - **Small reports & executive summaries** (e.g., `<= 10,000` rows, configurable via `STYLED_EXCEL_MAX_ROWS`): Use styled `openpyxl` workbooks with Indian number formatting (`#,##,##0` / `#,##,##0.00`), borders, fonts, and subtotal/Grand Total highlighting.
+     - **Large detailed lists** (`> STYLED_EXCEL_MAX_ROWS` up to Excel's `10,48,575`-row limit): Never load the full dataset into a Pandas DataFrame or build a full in-memory `openpyxl` DOM with per-cell styling objects or subtotal string-scanning loops. Instead, stream directly from the DuckDB cursor in batches via `openpyxl.Workbook(write_only=True)` (header styling only), sanitize illegal XML control characters on demand (`IllegalCharacterError`), and print periodic progress updates (e.g., every `50,000` rows).
+   - **1:1 Parity & Timing Transparency:** Validate exact exported row counts against SQL `COUNT(*)` under identical filter conditions (`[PARITY OK]` / `[PARITY MISMATCH]`) and display elapsed export duration for each generated file.
 
-**Objective:** Every standalone analytical script must be portable, independently executable and capable of generating both consolidated summary outputs and corresponding detailed record-level export files.
+**Objective:** Every project must mandatorily deliver a portable, independently executable `_standalone.py` analytical script capable of running directly from Windows CMD and generating both consolidated summary outputs and corresponding detailed record-level export files.
 
 **Key addition:** A standalone analytical script should not merely display results on screen. It must also generate downloadable/exportable summary and detailed list files so that the output can be independently reviewed and reused.
 
-### 14. DuckDB for Analytical Workloads
-For projects involving large datasets, CSV files, Excel files, Parquet files, billing data, or other structured data, **prefer DuckDB as the analytical database and SQL query engine** wherever appropriate.
+### 14. DuckDB as the Mandatory Default Database for All Projects
+Across all existing and future projects involving datasets, CSV files, Excel files, Parquet files, billing data, reports, dashboards, or any structured data storage and querying, **DuckDB must be used mandatorily as the default database and SQL query engine unless the user explicitly specifies a different database**.
 
-1. Use DuckDB for high-performance analytical operations such as filtering, aggregation, grouping, sorting, joining, and multi-file data analysis.
-2. Prefer querying CSV and Parquet files directly through DuckDB instead of unnecessarily loading the entire dataset into Pandas DataFrames.
-3. Use DuckDB SQL for complex analytical calculations, summaries, reconciliation, trend analysis, and report generation.
-4. Integrate DuckDB with Python and Pandas wherever additional data manipulation or processing is required.
-5. For dashboard applications, use DuckDB as the backend analytical engine and Streamlit as the presentation layer, wherever suitable.
-6. Support efficient processing of large datasets using DuckDB's columnar execution, query optimization, and memory-efficient processing capabilities.
-7. Avoid unnecessary data duplication and repeated loading of large files. Reuse database connections and intermediate results where appropriate.
-8. Use persistent DuckDB database files (`.duckdb`) when maintaining reusable analytical datasets or intermediate results is beneficial.
-9. Do not replace existing operational databases such as Oracle or PostgreSQL with DuckDB where transactional processing, centralized multi-user access, or operational application requirements demand a server-based database.
-10. Keep the implementation modular, reusable, and configurable so that data sources, file locations, and analytical queries can be changed without modifying core processing logic.
+1. Use DuckDB by default for all analytical and data-processing operations: filtering, aggregation, grouping, sorting, joining, reconciliation, and multi-file data analysis.
+2. Do not substitute SQLite, Pandas-only storage, flat-file full-table scans, or any other database engine unless the user explicitly specifies that database for the project.
+3. Prefer querying CSV and Parquet files directly through DuckDB instead of unnecessarily loading the entire dataset into Pandas DataFrames.
+4. Use DuckDB SQL for complex analytical calculations, summaries, reconciliation, trend analysis, and report generation.
+5. Integrate DuckDB with Python and Pandas wherever additional data manipulation or processing is required.
+6. For dashboard applications, use DuckDB as the mandatory backend database/analytical engine and Streamlit as the presentation layer, unless otherwise specified.
+7. Support efficient processing of large datasets using DuckDB's columnar execution, query optimization, and memory-efficient processing capabilities.
+8. Avoid unnecessary data duplication and repeated loading of large files. Reuse database connections and intermediate results where appropriate.
+9. Use persistent DuckDB database files (`.duckdb`) or ZSTD-compressed Parquet files when maintaining reusable datasets or intermediate results is beneficial.
+10. Use another server-based database (such as Oracle, PostgreSQL, or MySQL) **only when explicitly specified by the user** or when integrating with a pre-existing transactional operational database that cannot be replaced.
+11. Keep the implementation modular, reusable, and configurable so that data sources, file locations, and analytical queries can be changed without modifying core processing logic.
 
-**Preferred analytical architecture:**
+**Mandatory default architecture:**
 
-`CSV / Excel / Parquet → DuckDB → Python / Pandas → Streamlit Dashboard`
+`CSV / Excel / Parquet → DuckDB (.duckdb / Parquet) → Python / Pandas → Streamlit Dashboard`
 
-**Objective:** Achieve faster, scalable, and resource-efficient analytical processing without unnecessarily introducing a separate database server.
+**Objective:** Standardize DuckDB as the single mandatory default database across all projects for faster, scalable, zero-server data processing unless another database is explicitly specified.
 
 Scope and Priority:
 These standards are global and apply across all projects unless a project-specific requirement explicitly conflicts with a rule. Where a conflict exists, identify it and document the exception rather than silently ignoring the global standard.

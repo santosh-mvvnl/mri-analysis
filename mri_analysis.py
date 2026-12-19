@@ -56,9 +56,15 @@ DISCOMS: List[str] = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
 DEFAULT_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
 DEFAULT_RATE_PER_KW = 10000.0
 DEFAULT_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_cache")
-DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mri_output")
+DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 PLAIN_CSV_MAX_ROWS = 200_000
 EXCEL_MAX_ROWS = 1_048_575
+# Rule 13.9: Configurable practical thresholds for high-performance exports
+AUTO_EXCEL_MAX_ROWS = 100_000
+AUTO_EXCEL_MAX_CELLS = 5_000_000
+STYLED_EXCEL_MAX_ROWS = 10_000
+STREAM_EXCEL_PROGRESS_EVERY = 50_000
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 MONTH_NAMES: Dict[str, str] = {
     "01": "January", "02": "February", "03": "March", "04": "April",
@@ -1642,6 +1648,354 @@ def generate_excel_export(df: pd.DataFrame, sheet_title: str = "Summary") -> byt
     return out.getvalue()
 
 
+def _sanitize_xml_value(val: Any) -> Any:
+    """Strips illegal XML control characters on demand for safe openpyxl streaming writes."""
+    if isinstance(val, str):
+        return _ILLEGAL_XML_RE.sub("", val)
+    return val
+
+
+def _sql_literal(val: Any) -> str:
+    """Safe single-pass SQL string literal escaping for native DuckDB COPY."""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _build_where_literal(
+    filters: Optional[Dict[str, Sequence[str]]],
+    cohort: str = "all",
+    search_term: str = "",
+    available_cols: Optional[Iterable[str]] = None,
+) -> str:
+    """Builds a literal-escaped WHERE clause for DuckDB native COPY (which may disallow ? params)."""
+    clauses: List[str] = []
+    avail_set = set(available_cols) if available_cols is not None else None
+    if filters:
+        for col, vals in filters.items():
+            if col not in ALLOWED_FILTER_COLS:
+                continue
+            if avail_set is not None and col not in avail_set:
+                continue
+            if vals is None:
+                continue
+            clean_vals = [str(v) for v in vals]
+            if not clean_vals:
+                clauses.append("1 = 0")
+            else:
+                lits = ", ".join(_sql_literal(v) for v in clean_vals)
+                clauses.append(f"{_quote_ident(col)} IN ({lits})")
+    c_sql = _cohort_clause(cohort)
+    if c_sql:
+        clauses.append(c_sql)
+    s_term = (search_term or "").strip().upper()
+    if s_term:
+        s_cols = [sc for sc in SEARCH_FIELDS if (avail_set is None or sc in avail_set)]
+        if s_cols:
+            like_lit = _sql_literal(f"%{s_term}%")
+            or_parts = [f"UPPER(COALESCE(CAST({_quote_ident(sc)} AS VARCHAR), '')) LIKE {like_lit}" for sc in s_cols]
+            clauses.append("(" + " OR ".join(or_parts) + ")")
+    return " AND ".join(clauses) if clauses else "1 = 1"
+
+
+def _count_matching_rows(
+    parquet_path: str,
+    filters: Optional[Dict[str, Sequence[str]]] = None,
+    cohort: str = "all",
+    search_term: str = "",
+) -> int:
+    """Computes exact SQL COUNT(*) under identical filter/cohort/search criteria for 1:1 parity."""
+    con = _connect_ro()
+    try:
+        all_cols = [r[0] for r in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [parquet_path]).fetchall()]
+        where_sql, params = _build_where(filters, cohort=cohort, search_term=search_term, available_cols=all_cols)
+        return int(con.execute(f"SELECT COUNT(*) FROM read_parquet(?) WHERE {where_sql}", [parquet_path] + params).fetchone()[0])
+    finally:
+        con.close()
+
+
+def _count_csv_rows(csv_path: str, is_gzip: bool = False) -> int:
+    """Counts data rows (excluding header) in a written CSV/CSV.GZ file safely."""
+    opener = (lambda p: gzip.open(p, "rt", encoding="utf-8", errors="ignore")) if is_gzip else (lambda p: open(p, "r", encoding="utf-8", errors="ignore"))
+    with opener(csv_path) as f:
+        reader = csv.reader(f)
+        next(reader, None)  # skip header
+        return sum(1 for _ in reader)
+
+
+def export_csv_duckdb_native(
+    parquet_path: str,
+    output_path: str,
+    filters: Optional[Dict[str, Sequence[str]]] = None,
+    cohort: str = "all",
+    search_term: str = "",
+    columns: Optional[List[str]] = None,
+    use_gzip: bool = False,
+) -> Tuple[int, float]:
+    """
+    Rule 13.9: Multi-threaded native DuckDB COPY export to CSV/CSV.GZ.
+    Validates exact exported row count against SQL COUNT(*) and falls back cleanly
+    to stream_export_csv if native COPY fails for any reason.
+    """
+    t0 = time.time()
+    expected = _count_matching_rows(parquet_path, filters=filters, cohort=cohort, search_term=search_term)
+    con = _connect_ro()
+    try:
+        all_cols = [r[0] for r in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [parquet_path]).fetchall()]
+        user_cols = [c for c in all_cols if c not in INTERNAL_HELPER_COLS]
+        sel_cols = [c for c in columns if c in user_cols] if columns else user_cols
+        col_sql = ", ".join(_quote_ident(c) for c in sel_cols)
+        where_lit = _build_where_literal(filters, cohort=cohort, search_term=search_term, available_cols=all_cols)
+        pq_lit = _sql_literal(parquet_path.replace("\\", "/"))
+        out_lit = _sql_literal(output_path.replace("\\", "/"))
+        gz_opt = ", COMPRESSION GZIP" if use_gzip else ""
+        copy_sql = f"COPY (SELECT {col_sql} FROM read_parquet({pq_lit}) WHERE {where_lit}) TO {out_lit} (FORMAT CSV, HEADER true{gz_opt})"
+        con.execute(copy_sql)
+        con.close()
+        written = _count_csv_rows(output_path, is_gzip=use_gzip)
+        elapsed = time.time() - t0
+        status = "PARITY OK" if written == expected else "PARITY MISMATCH"
+        print(
+            f"[{status}] DuckDB native COPY {os.path.basename(output_path)} "
+            f"expected={format_in(expected)} written={format_in(written)} [{elapsed:.2f}s]",
+            file=sys.stderr,
+        )
+        return written, elapsed
+    except Exception as e:
+        try:
+            con.close()
+        except Exception:
+            pass
+        print(f"[Info] Native DuckDB COPY fallback to streaming csv.writer ({e})", file=sys.stderr)
+        with open(output_path, "wb") as f:
+            written = stream_export_csv(
+                parquet_path, f, filters=filters, cohort=cohort,
+                search_term=search_term, columns=columns, use_gzip=use_gzip,
+                expected_count=expected, label=os.path.basename(output_path),
+            )
+        return written, time.time() - t0
+
+
+def export_excel_streaming(
+    parquet_path: str,
+    output_path: Optional[str] = None,
+    filters: Optional[Dict[str, Sequence[str]]] = None,
+    cohort: str = "all",
+    search_term: str = "",
+    columns: Optional[List[str]] = None,
+    sheet_title: str = "Consumer Details",
+    batch_size: int = 5000,
+    progress_every: int = STREAM_EXCEL_PROGRESS_EVERY,
+) -> Tuple[Optional[bytes], int, float]:
+    """
+    Rule 13.9: Low-memory streaming Excel (.xlsx) export using openpyxl.Workbook(write_only=True).
+    Streams directly from DuckDB cursor in batches (header styling only), sanitizes illegal XML
+    control characters on demand, prints progress every 50,000 rows, and validates 1:1 SQL parity.
+    If output_path is provided, writes directly to disk and returns (None, written, elapsed).
+    If output_path is None, returns (xlsx_bytes, written, elapsed).
+    """
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.utils.exceptions import IllegalCharacterError
+
+    t0 = time.time()
+    expected = _count_matching_rows(parquet_path, filters=filters, cohort=cohort, search_term=search_term)
+    if expected > EXCEL_MAX_ROWS:
+        raise ValueError(
+            f"Filtered dataset has {format_in(expected)} rows, exceeding Excel's {format_in(EXCEL_MAX_ROWS)}-row limit. Use --format csv or csv.gz."
+        )
+
+    con = _connect_ro()
+    wb = openpyxl.Workbook(write_only=True)
+    ws_title = re.sub(r'[\\/*?:\[\]]+', "_", str(sheet_title)).strip()[:31] or "Consumer Details"
+    ws = wb.create_sheet(title=ws_title)
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+
+    written = 0
+    try:
+        all_cols = [r[0] for r in con.execute("DESCRIBE SELECT * FROM read_parquet(?)", [parquet_path]).fetchall()]
+        user_cols = [c for c in all_cols if c not in INTERNAL_HELPER_COLS]
+        sel_cols = [c for c in columns if c in user_cols] if columns else user_cols
+        where_sql, params = _build_where(filters, cohort=cohort, search_term=search_term, available_cols=all_cols)
+        col_sql = ", ".join(_quote_ident(c) for c in sel_cols)
+
+        # Header styling only (zero per-cell styling overhead on data rows!)
+        hdr_cells = []
+        for col_name in sel_cols:
+            cell = WriteOnlyCell(ws, value=col_name)
+            cell.fill = header_fill
+            cell.font = header_font
+            hdr_cells.append(cell)
+        ws.append(hdr_cells)
+
+        cur = con.execute(f"SELECT {col_sql} FROM read_parquet(?) WHERE {where_sql}", [parquet_path] + params)
+        next_progress = progress_every
+        while True:
+            batch = cur.fetchmany(batch_size)
+            if not batch:
+                break
+            for row in batch:
+                try:
+                    ws.append(list(row))
+                except IllegalCharacterError:
+                    ws.append([_sanitize_xml_value(v) for v in row])
+                written += 1
+            if progress_every > 0 and written >= next_progress:
+                print(
+                    f"  [Excel Streaming] {format_in(written)} / {format_in(expected)} rows written ({time.time() - t0:.1f}s)...",
+                    file=sys.stderr,
+                )
+                next_progress += progress_every
+    finally:
+        con.close()
+
+    if output_path:
+        wb.save(output_path)
+        out_bytes = None
+    else:
+        buf = io.BytesIO()
+        wb.save(buf)
+        out_bytes = buf.getvalue()
+
+    elapsed = time.time() - t0
+    status = "PARITY OK" if written == expected else "PARITY MISMATCH"
+    print(
+        f"[{status}] Streaming XLSX {os.path.basename(output_path) if output_path else 'memory'} "
+        f"expected={format_in(expected)} written={format_in(written)} [{elapsed:.2f}s]",
+        file=sys.stderr,
+    )
+    return out_bytes, written, elapsed
+
+
+def generate_summary_workbook(
+    kpi: Dict[str, Any],
+    summary_df: pd.DataFrame,
+    level_label: str,
+    period_label: str,
+    filters: Dict[str, List[str]],
+) -> bytes:
+    """
+    Generates a multi-sheet styled Excel (.xlsx) summary workbook with:
+      1. 'KPI Summary' worksheet (executive KPIs, active scope & filter metadata)
+      2. '<Level> Summary' worksheet (hierarchy summary with subtotals & Grand Total)
+    Uses Indian number formatting (#,##,##0 / #,##,##0.00).
+    """
+    wb = openpyxl.Workbook()
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    sub_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    gt_fill = PatternFill(start_color="BAE6FD", end_color="BAE6FD", fill_type="solid")
+    thin_border = Border(
+        left=Side(style="thin", color="CBD5E1"),
+        right=Side(style="thin", color="CBD5E1"),
+        top=Side(style="thin", color="CBD5E1"),
+        bottom=Side(style="thin", color="CBD5E1"),
+    )
+    center_align = Alignment(horizontal="center", vertical="center")
+    left_align = Alignment(horizontal="left", vertical="center")
+    right_align = Alignment(horizontal="right", vertical="center")
+
+    ws_kpi = wb.active
+    ws_kpi.title = "KPI Summary"
+    ws_kpi.views.sheetView[0].showGridLines = True
+    kpi_rows = [
+        ("Billing Period", str(period_label)),
+        ("Summary Level", str(level_label)),
+        ("Active Filters", json.dumps(filters) if filters else "ALL (Unfiltered)"),
+        ("Total Consumers (Distinct DISCOM+ACCT_ID)", int(kpi.get("total_consumers", 0))),
+        ("Total Rows in Scope", int(kpi.get("total_rows", 0))),
+        ("Billed Consumers", int(kpi.get("billed_consumers", 0))),
+        ("Unbilled Consumers", int(kpi.get("unbilled_consumers", 0))),
+        ("Billing %", float(kpi.get("billing_ratio", 0.0))),
+        ("Sold Units (MU)", float(kpi.get("sold_units_mu", 0.0))),
+        ("Sold Units (kWh)", float(kpi.get("sold_units_kwh", 0.0))),
+        ("Current Assessment (₹)", float(kpi.get("current_assessment", 0.0))),
+        ("CA Excl. Subsidy (₹)", float(kpi.get("ca_ex_subs", 0.0))),
+        ("CA Accounts (Numeric)", int(kpi.get("ca_consumers", 0))),
+        ("Paying Consumers (Distinct)", int(kpi.get("payment_count", 0))),
+        ("Total Payment Realization (₹)", float(kpi.get("payment_amount", 0.0))),
+        ("Total Outstanding Dues (₹)", float(kpi.get("total_outstanding", 0.0))),
+        ("Outstanding Accounts (> 0)", int(kpi.get("outstanding_consumers", 0))),
+        ("Generated At", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    ]
+    ws_kpi.append(["Metric / Attribute", "Value"])
+    for c_i in (1, 2):
+        cell = ws_kpi.cell(row=1, column=c_i)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = center_align
+        cell.border = thin_border
+    for r_i, (k_label, k_val) in enumerate(kpi_rows, start=2):
+        ws_kpi.append([k_label, k_val])
+        c1 = ws_kpi.cell(row=r_i, column=1)
+        c2 = ws_kpi.cell(row=r_i, column=2)
+        c1.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+        c1.alignment = left_align
+        c1.border = thin_border
+        c2.font = Font(name="Calibri", size=10, color="1E293B")
+        c2.border = thin_border
+        if isinstance(k_val, int):
+            c2.alignment = right_align
+            c2.number_format = "#,##,##0"
+        elif isinstance(k_val, float):
+            c2.alignment = right_align
+            c2.number_format = "#,##,##0.00"
+        else:
+            c2.alignment = left_align
+    ws_kpi.column_dimensions["A"].width = 44
+    ws_kpi.column_dimensions["B"].width = 48
+    ws_kpi.freeze_panes = "A2"
+
+    if not summary_df.empty:
+        clean_df = summary_df[[c for c in summary_df.columns if not str(c).startswith("_")]].copy()
+        ws_title = re.sub(r'[\\/*?:\[\]]+', "_", f"{level_label} Summary").strip()[:31] or "Summary"
+        ws = wb.create_sheet(title=ws_title)
+        ws.views.sheetView[0].showGridLines = True
+        cols = list(clean_df.columns)
+        ws.append(cols)
+        for col_idx in range(1, len(cols) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = center_align
+            cell.border = thin_border
+        for row_idx, row_data in enumerate(clean_df.itertuples(index=False), start=2):
+            row_list = list(row_data)
+            ws.append(row_list)
+            row_str = " ".join(str(x) for x in row_list)
+            is_gt = "GRAND TOTAL" in row_str
+            is_sub = (not is_gt) and ("Subtotal (" in row_str)
+            for col_idx, val in enumerate(row_list, start=1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                cell.border = thin_border
+                if is_gt:
+                    cell.fill = gt_fill
+                    cell.font = Font(name="Calibri", size=10, bold=True, color="0369A1")
+                elif is_sub:
+                    cell.fill = sub_fill
+                    cell.font = Font(name="Calibri", size=10, bold=True, color="0F172A")
+                else:
+                    cell.font = Font(name="Calibri", size=10, color="1E293B")
+                if isinstance(val, (int, np.integer)):
+                    cell.alignment = right_align
+                    cell.number_format = "#,##,##0"
+                elif isinstance(val, (float, np.floating)):
+                    cell.alignment = right_align
+                    cell.number_format = "#,##,##0.00"
+                else:
+                    cell.alignment = left_align
+        for col_idx, col_name in enumerate(cols, start=1):
+            max_len = max(len(str(col_name)), 12)
+            for r_i in range(2, min(len(clean_df) + 2, 100)):
+                v = ws.cell(row=r_i, column=col_idx).value
+                if v is not None:
+                    max_len = max(max_len, len(str(v)))
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(42, max_len + 3)
+        ws.freeze_panes = "A2"
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
 def export_list_to_file(
     parquet_path: str,
     output_path: str,
@@ -1650,30 +2004,52 @@ def export_list_to_file(
     search_term: str = "",
     columns: Optional[List[str]] = None,
     fmt: str = "csv",
-) -> Tuple[str, int]:
-    """Exports exact filtered consumer records directly to csv, csv.gz, or xlsx."""
+) -> Tuple[str, int, float]:
+    """
+    Exports exact filtered consumer records using Rule 13.9 high-performance tiers:
+    - csv / csv.gz: Multi-threaded native DuckDB COPY (with streaming fallback)
+    - xlsx (<= STYLED_EXCEL_MAX_ROWS): Styled openpyxl workbook with Indian formatting
+    - xlsx (> STYLED_EXCEL_MAX_ROWS up to EXCEL_MAX_ROWS): Streaming write_only=True Excel writer
+    Returns (output_path, written_rows, elapsed_seconds).
+    """
     fmt_l = fmt.strip().lower()
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     if fmt_l == "xlsx":
-        df, total_cnt = query_consumer_page(
-            parquet_path, filters=filters, cohort=cohort,
-            search_term=search_term, columns=columns, offset=0, limit=EXCEL_MAX_ROWS
-        )
-        if total_cnt > EXCEL_MAX_ROWS:
+        expected = _count_matching_rows(parquet_path, filters=filters, cohort=cohort, search_term=search_term)
+        if expected > EXCEL_MAX_ROWS:
             raise ValueError(
-                f"Filtered dataset has {format_in(total_cnt)} rows, exceeding Excel's {format_in(EXCEL_MAX_ROWS)}-row limit. Use --format csv or csv.gz."
+                f"Filtered dataset has {format_in(expected)} rows, exceeding Excel's {format_in(EXCEL_MAX_ROWS)}-row limit. Use --format csv or csv.gz."
             )
-        xlsx_bytes = generate_excel_export(df, sheet_title="Consumer Details")
-        with open(output_path, "wb") as f:
-            f.write(xlsx_bytes)
-        return output_path, len(df)
-    use_gz = (fmt_l in ("csv.gz", "gz"))
-    with open(output_path, "wb") as f:
-        written = stream_export_csv(
-            parquet_path, f, filters=filters, cohort=cohort,
-            search_term=search_term, columns=columns, use_gzip=use_gz, label=os.path.basename(output_path)
+        if expected <= STYLED_EXCEL_MAX_ROWS:
+            t0 = time.time()
+            df, total_cnt = query_consumer_page(
+                parquet_path, filters=filters, cohort=cohort,
+                search_term=search_term, columns=columns, offset=0, limit=STYLED_EXCEL_MAX_ROWS,
+            )
+            xlsx_bytes = generate_excel_export(df, sheet_title="Consumer Details")
+            with open(output_path, "wb") as f:
+                f.write(xlsx_bytes)
+            elapsed = time.time() - t0
+            status = "PARITY OK" if len(df) == expected else "PARITY MISMATCH"
+            print(
+                f"[{status}] Styled XLSX {os.path.basename(output_path)} "
+                f"expected={format_in(expected)} written={format_in(len(df))} [{elapsed:.2f}s]",
+                file=sys.stderr,
+            )
+            return output_path, len(df), elapsed
+        _, written, elapsed = export_excel_streaming(
+            parquet_path, output_path=output_path, filters=filters,
+            cohort=cohort, search_term=search_term, columns=columns,
+            sheet_title="Consumer Details",
         )
-    return output_path, written
+        return output_path, written, elapsed
+
+    use_gz = (fmt_l in ("csv.gz", "gz"))
+    written, elapsed = export_csv_duckdb_native(
+        parquet_path, output_path, filters=filters, cohort=cohort,
+        search_term=search_term, columns=columns, use_gzip=use_gz,
+    )
+    return output_path, written, elapsed
 
 
 # ----------------- STANDALONE CMD INTERFACE -----------------
@@ -1740,9 +2116,11 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument("--cohort", choices=["all", "billed", "unbilled", "paid", "unpaid", "ca", "ca_valid", "outstanding"], default="all")
     parser.add_argument("--search", default="", help="Optional free-text search term for list export")
     parser.add_argument("--columns", default="all", help="Column preset (executive|billing|technical|all) or comma-separated column names")
-    parser.add_argument("--export-summary", action="store_true", help="Export hierarchy summary as .xlsx and .csv")
-    parser.add_argument("--export-list", action="store_true", help="Export exact filtered consumer list")
-    parser.add_argument("--format", choices=["csv", "csv.gz", "xlsx"], default="csv", help="Consumer list export format")
+    parser.add_argument("--export-summary", dest="export_summary", action="store_true", default=True, help="Export summary Excel (.xlsx) & CSV (enabled by default per Rule #13)")
+    parser.add_argument("--no-export-summary", dest="export_summary", action="store_false", help="Disable automatic summary export")
+    parser.add_argument("--export-list", dest="export_list", action="store_true", default=True, help="Export exact filtered consumer list (enabled by default per Rule #13)")
+    parser.add_argument("--no-export-list", dest="export_list", action="store_false", help="Disable automatic consumer list export")
+    parser.add_argument("--format", choices=["auto", "xlsx", "csv", "csv.gz"], default="auto", help="List export format (auto switches to .csv above AUTO_EXCEL_MAX_ROWS/CELLS; default: auto)")
     parser.add_argument("--rebuild-cache", action="store_true", help="Force re-extraction from source CSV.GZ files")
     args = parser.parse_args(argv)
 
@@ -1809,27 +2187,72 @@ def main(argv: Optional[List[str]] = None):
         print(summary_df[disp_cols].to_string(index=False))
         print("=" * 90)
 
-    # 3. Optional Exports
-    os.makedirs(args.output_dir, exist_ok=True)
+    # 3. Mandatory Automatic Exports (Summary + Detailed List) to configurable output/ directory (Rule #13 & #13.9)
+    out_dir = os.path.abspath(args.output_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    exported_files: List[Tuple[str, str, int, float]] = []
+
     if args.export_summary and not summary_df.empty:
-        clean_sum = summary_df[[c for c in summary_df.columns if not c.startswith("_")]]
-        sum_csv = os.path.join(args.output_dir, f"mri_summary_{args.level}_{period_tag}.csv")
-        sum_xlsx = os.path.join(args.output_dir, f"mri_summary_{args.level}_{period_tag}.xlsx")
-        clean_sum.to_csv(sum_csv, index=False, encoding="utf-8")
+        clean_sum = summary_df[[c for c in summary_df.columns if not str(c).startswith("_")]]
+        sum_xlsx = os.path.join(out_dir, f"mri_summary_{args.level}_{period_tag}.xlsx")
+        sum_csv = os.path.join(out_dir, f"mri_summary_{args.level}_{period_tag}.csv")
+
+        t_sx = time.time()
         with open(sum_xlsx, "wb") as xf:
-            xf.write(generate_excel_export(clean_sum, sheet_title=f"{args.level.title()} Summary"))
-        print(f"[Saved] Summary CSV  : {sum_csv}")
-        print(f"[Saved] Summary XLSX : {sum_xlsx}")
+            xf.write(generate_summary_workbook(
+                kpi=kpi,
+                summary_df=summary_df,
+                level_label=args.level.title(),
+                period_label=meta.get("billing_month_label", period_tag),
+                filters=filters,
+            ))
+        sx_elapsed = time.time() - t_sx
+
+        t_sc = time.time()
+        clean_sum.to_csv(sum_csv, index=False, encoding="utf-8")
+        sc_elapsed = time.time() - t_sc
+
+        exported_files.append(("Summary Workbook (XLSX)", sum_xlsx, len(clean_sum), sx_elapsed))
+        exported_files.append(("Summary Table (CSV)", sum_csv, len(clean_sum), sc_elapsed))
 
     if args.export_list:
         sel_cols = _resolve_cli_columns(args.columns, parquet_path)
-        ext = args.format
-        out_file = os.path.join(args.output_dir, f"mri_consumers_{args.cohort}_{period_tag}.{ext}")
-        path_out, written = export_list_to_file(
+        all_user_cols = get_parquet_columns(parquet_path)
+        n_cols = len(sel_cols) if sel_cols is not None else len(all_user_cols)
+        exact_rows = _count_matching_rows(parquet_path, filters=filters, cohort=args.cohort, search_term=args.search)
+        total_cells = exact_rows * n_cols
+
+        chosen_fmt = args.format
+        if chosen_fmt == "auto":
+            if exact_rows > AUTO_EXCEL_MAX_ROWS or total_cells > AUTO_EXCEL_MAX_CELLS:
+                chosen_fmt = "csv"
+                print(
+                    f"[Notice] Detailed list has {format_in(exact_rows)} rows × {format_in(n_cols)} cols "
+                    f"= {format_in(total_cells)} cells (exceeds auto-Excel threshold of "
+                    f"{format_in(AUTO_EXCEL_MAX_ROWS)} rows / {format_in(AUTO_EXCEL_MAX_CELLS)} cells). "
+                    "Automatically switching to high-speed native DuckDB CSV (.csv). "
+                    "Use --format xlsx to explicitly force Excel export."
+                )
+            else:
+                chosen_fmt = "xlsx"
+
+        out_file = os.path.join(out_dir, f"mri_consumers_{args.cohort}_{period_tag}.{chosen_fmt}")
+        path_out, written, elapsed = export_list_to_file(
             parquet_path, out_file, filters=filters, cohort=args.cohort,
-            search_term=args.search, columns=sel_cols, fmt=args.format
+            search_term=args.search, columns=sel_cols, fmt=chosen_fmt,
         )
-        print(f"[Saved] Consumer List: {path_out} ({format_in(written)} rows)")
+        tier_note = "CSV" if chosen_fmt != "xlsx" else ("XLSX styled" if written <= STYLED_EXCEL_MAX_ROWS else "XLSX streaming")
+        exported_files.append((f"Detailed List ({tier_note})", path_out, written, elapsed))
+
+    print("\n" + "-" * 96)
+    print(f"EXPORT COMPLETION STATUS — Output Directory: {out_dir}")
+    print("-" * 96)
+    if exported_files:
+        for label_txt, fpath, row_cnt, elapsed_s in exported_files:
+            print(f"  [OK] {label_txt:<30}: {fpath} ({format_in(row_cnt)} rows, {elapsed_s:.2f}s)")
+    else:
+        print("  [Skipped] All exports disabled via CLI flags.")
+    print("-" * 96)
 
 
 if __name__ == "__main__":
