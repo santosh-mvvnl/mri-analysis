@@ -150,6 +150,40 @@ Implement omnidirectional cascading filters without compromising performance on 
 - **Root-Cause Bottleneck Resolution:** Fix the actual performance bottlenecks instead of disabling omnidirectional cascading or changing the expected filtering behavior. Report the measured results and any remaining limitations.
 - **Mandatory acceptance criterion:** Filters maintain sub-second responsiveness with full omnidirectional cascading, strict 1:1 count parity, and zero degradation as dataset volumes scale.
 
+### 13. Standalone CMD Execution and Portability
+Whenever a Python script (`.py`) is created, it must be designed as a **self-contained, independently executable file**.
+
+1. The `.py` file must be capable of running directly through Windows Command Prompt (CMD), without depending on the project's working directory or execution context.
+2. All required imports, configurations, file paths, and initialization logic must be included or handled within the script.
+3. Use absolute paths, paths derived dynamically from the script's own location, or user-provided paths wherever appropriate. Avoid hard-coded dependencies on the original project directory.
+4. Ensure that all required dependencies are clearly identified and that the script provides meaningful error messages if any dependency or input file is missing.
+5. The script must be portable: it should be possible to copy the `.py` file to another folder or computer and execute it independently, subject only to the availability of its required dependencies and input files.
+6. Provide a clear CMD execution example:
+
+   `python filename.py`
+
+7. Do not rely on relative imports, project-specific modules, or other files within the original project unless those dependencies are explicitly packaged or otherwise made available.
+
+### 14. DuckDB for Analytical Workloads
+For projects involving large datasets, CSV files, Excel files, Parquet files, billing data, or other structured data, **prefer DuckDB as the analytical database and SQL query engine** wherever appropriate.
+
+1. Use DuckDB for high-performance analytical operations such as filtering, aggregation, grouping, sorting, joining, and multi-file data analysis.
+2. Prefer querying CSV and Parquet files directly through DuckDB instead of unnecessarily loading the entire dataset into Pandas DataFrames.
+3. Use DuckDB SQL for complex analytical calculations, summaries, reconciliation, trend analysis, and report generation.
+4. Integrate DuckDB with Python and Pandas wherever additional data manipulation or processing is required.
+5. For dashboard applications, use DuckDB as the backend analytical engine and Streamlit as the presentation layer, wherever suitable.
+6. Support efficient processing of large datasets using DuckDB's columnar execution, query optimization, and memory-efficient processing capabilities.
+7. Avoid unnecessary data duplication and repeated loading of large files. Reuse database connections and intermediate results where appropriate.
+8. Use persistent DuckDB database files (`.duckdb`) when maintaining reusable analytical datasets or intermediate results is beneficial.
+9. Do not replace existing operational databases such as Oracle or PostgreSQL with DuckDB where transactional processing, centralized multi-user access, or operational application requirements demand a server-based database.
+10. Keep the implementation modular, reusable, and configurable so that data sources, file locations, and analytical queries can be changed without modifying core processing logic.
+
+**Preferred analytical architecture:**
+
+`CSV / Excel / Parquet → DuckDB → Python / Pandas → Streamlit Dashboard`
+
+**Objective:** Achieve faster, scalable, and resource-efficient analytical processing without unnecessarily introducing a separate database server.
+
 Scope and Priority:
 These standards are global and apply across all projects unless a project-specific requirement explicitly conflicts with a rule. Where a conflict exists, identify it and document the exception rather than silently ignoring the global standard.
 Update `global.md` as the persistent source of these standards, and apply them to subsequent development work. Inspect existing projects for violations when they are next modified; do not claim that all existing projects have been updated or validated unless that work has actually been completed.
