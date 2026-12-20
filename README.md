@@ -47,29 +47,35 @@ Or:
 ```powershell
 python -m streamlit run dashboard.py
 ```
+On startup (Rule **#15**), the dashboard prompts you to explicitly select:
+- Your **Master Data folder** (`.csv.gz` registers) **and** **Division Code Mapping Excel file** (`.xlsx/.xls`), **or**
+- An existing **DuckDB Parquet cache** from `data_cache/`.
 
 ### 2. Standalone CLI Usage (`mri_analysis_standalone.py` — Zero Dependent Files Needed)
-By default (Rules **#13**, **#13.9**, and **#14**), `mri_analysis_standalone.py` uses **DuckDB** and **automatically exports both Summary Files** (`KPI Summary` + `<Level> Summary` in `.xlsx` plus `.csv`) **and detailed List Files** into an auto-created `output/` folder alongside the script:
+By default (Rules **#13**, **#13.9**, **#14.12**, and **#15**), `mri_analysis_standalone.py` uses **host-aware DuckDB**, prompts interactively for any omitted Master Data folder / Division Mapping Excel file, prints a full import & resource audit summary, and **automatically exports both Summary Files** (`KPI Summary` + `<Level> Summary` in `.xlsx` plus `.csv`) **and detailed List Files** into an auto-created `output/` folder alongside the script:
+- **Dynamic DuckDB Resource Sizing (Rule #14.12):** Computes `threads`, `memory_limit`, `temp_directory` (`duckdb_temp/`, git-ignored), and `max_temp_directory_size` dynamically from host RAM/CPU/disk with `enable_external_file_cache = false`, RAM-scaled multi-file batching, and conditional `union_by_name=true` (only on schema mismatch). Override via environment variables (`DUCKDB_THREADS`, `DUCKDB_MEMORY_LIMIT`, `DUCKDB_TEMP_DIR`, `DUCKDB_MAX_TEMP_SIZE`) or CLI flags (`--duckdb-threads`, `--duckdb-memory-limit`, `--duckdb-temp-dir`, `--duckdb-max-temp-size`).
 - **`--format auto` thresholds:** `AUTO_EXCEL_MAX_ROWS = 100,000` and `AUTO_EXCEL_MAX_CELLS = 5,000,000` (larger or wider lists automatically switch to high-speed native DuckDB `COPY` `.csv` with exact row/col/cell notice and instructions to force `--format xlsx`).
 - **Tiered Excel export:** Styled `openpyxl` workbook (Indian formatting, borders, subtotals) for `<= 10,000` rows (`STYLED_EXCEL_MAX_ROWS`); low-memory `write_only=True` streaming from DuckDB cursor (header styling only, XML illegal-control-char sanitization, progress every `50,000` rows) for larger lists up to `10,48,575` rows.
 - **Native DuckDB `COPY`:** Multi-threaded `COPY (SELECT ...) TO ... (FORMAT CSV, HEADER true[, COMPRESSION GZIP])` with safe fallback to streaming `csv.writer`.
 - **1:1 Parity & Timing:** Every export validates exact row count against SQL `COUNT(*)` (`[PARITY OK]` / `[PARITY MISMATCH]`) and displays elapsed export time.
 
 ```powershell
-# Extract raw master folder -> Parquet + automatic Summary (.xlsx/.csv) & List export in output\
-python mri_analysis_standalone.py --input-dir "D:\Master Data\112026" --level discom
+# Interactive selection (prompts for Master Data folder + Division Mapping Excel)
+python mri_analysis_standalone.py
 
-# Query cached Parquet with multiple filters (exports Summary .xlsx/.csv + List .xlsx automatically)
+# Scripted raw extraction -> Parquet + automatic Summary (.xlsx/.csv) & List export in output\
+python mri_analysis_standalone.py --input-dir "D:\Master Data\112026" `
+  --mapping-file "D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx" --level discom
+
+# Query cached Parquet with multiple filters (exports Summary .xlsx/.csv + List automatically)
 python mri_analysis_standalone.py --parquet "data_cache\112026_mri_dataset.parquet" `
   --filter DISCOM=PVVNL --filter BILL_CYC_CD=MRI,HV --filter CA_RULE_VALID=YES `
   --cohort billed --level division --subtotals
 
 # Fast bootstrap Parquet from an existing consolidated dossier CSV.GZ
 python mri_analysis_standalone.py --bootstrap-csv "output\consumer_dossiers\ALL_UP_matching.csv.gz" `
+  --mapping-file "D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx" `
   --month 11 --year 2026 --level discom
-
-# Interactive folder picker (if no source flags provided)
-python mri_analysis_standalone.py
 ```
 
 ---

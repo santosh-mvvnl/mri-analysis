@@ -206,12 +206,37 @@ Across all existing and future projects involving datasets, CSV files, Excel fil
 9. Use persistent DuckDB database files (`.duckdb`) or ZSTD-compressed Parquet files when maintaining reusable datasets or intermediate results is beneficial.
 10. Use another server-based database (such as Oracle, PostgreSQL, or MySQL) **only when explicitly specified by the user** or when integrating with a pre-existing transactional operational database that cannot be replaced.
 11. Keep the implementation modular, reusable, and configurable so that data sources, file locations, and analytical queries can be changed without modifying core processing logic.
+12. **Dynamic, Host-Aware DuckDB Resource Sizing, Disk Spilling & Batched Execution:** Never hard-code DuckDB `memory_limit`, `threads`, or temp-spill caps to a single machine's hardware across portals/dashboards, data pipelines, or `_standalone.py` scripts.
+    - **Dynamic Host Sizing:** Compute safe limits at runtime from the host's actual RAM (`psutil` with OS stdlib fallbacks such as Windows `GlobalMemoryStatusEx`, `/proc/meminfo`, or `os.sysconf`), CPU count, and free disk space (`shutil.disk_usage`) — e.g., `memory_limit = max(512 MiB, min(65% of available RAM, 50% of total RAM))`, `threads` bounded by both CPU headroom (`cores // 2`) and memory-per-thread (~`0.75 GiB`), and `max_temp_directory_size` scaled to free disk space (e.g., `50%`, floored at `1 GiB`). Allow explicit overrides via environment variables (`DUCKDB_THREADS`, `DUCKDB_MEMORY_LIMIT`, `DUCKDB_TEMP_DIR`, `DUCKDB_MAX_TEMP_SIZE`) or CLI flags.
+    - **Disk Spilling & Cache Hygiene:** Configure an explicit, auto-created `temp_directory` (git-ignored) and set `enable_external_file_cache = false` (and `preserve_insertion_order = false` when order is not required) so large `:memory:` queries spill safely to disk instead of raising Out-of-Memory errors.
+    - **Avoid Unnecessary `union_by_name=true`:** Default to standard multi-file reads and enable `union_by_name=true` only when a schema mismatch is detected.
+    - **RAM-Scaled Batched Execution:** For large multi-file scans, split files dynamically into batches sized from the allocated RAM budget and pre-aggregate additive metrics (`SUM`, `COUNT`, `MIN`, `MAX`, and exact `AVG` via `SUM`/`COUNT` pairs) before rolling up identically in DuckDB, while running non-additive metrics (`COUNT DISTINCT`) single-pass with active disk spilling. Validate exact single-pass vs. batched parity in automated tests.
 
 **Mandatory default architecture:**
 
 `CSV / Excel / Parquet → DuckDB (.duckdb / Parquet) → Python / Pandas → Streamlit Dashboard`
 
 **Objective:** Standardize DuckDB as the single mandatory default database across all projects for faster, scalable, zero-server data processing unless another database is explicitly specified.
+
+### 15. Mandatory Interactive Folder / File Selection for All Data Imports
+Whenever any project, dashboard, pipeline, or `_standalone.py` script requires importing one or more external folders or files (e.g., source data directories, CSV/Excel/Parquet/ZIP/GZIP datasets, division/reference mapping workbooks, templates, or config files), **it must mandatorily ask the user to select the folder or file rather than silently assuming or auto-importing a hard-coded path**.
+
+1. **No Silent Auto-Import:** Never silently fall back to a fixed drive/folder path (e.g., `D:\Master Data\...`) without explicit user selection or confirmation. An optional previously used or suggested default path may be displayed **for confirmation only**, never imported silently.
+2. **Interactive Selection in `_standalone.py` / Windows CMD Scripts:**
+   - When a required folder or file path is not explicitly passed via CLI arguments (e.g., `--input`, `--mapping`, `--config`), prompt the user interactively before proceeding.
+   - Prefer a native OS picker dialog (`tkinter.filedialog.askdirectory` / `askopenfilename` / `askopenfilenames`) on desktop environments, with a clean CMD text-input fallback when running headless or when `tkinter` is unavailable.
+   - Explicit CLI arguments passed directly by the user satisfy the selection requirement (preserving scriptable/batch execution without blocking), provided the resolved paths are printed clearly and validated before import.
+3. **Interactive Selection in Dashboards / Web Portals (e.g., Streamlit):**
+   - Provide an explicit file uploader, folder browser, or native browse button + editable path input for every required import (data folder, reference mapping file, etc.).
+   - Require the user to select or explicitly confirm the target path before scanning or loading records.
+4. **Validation, Re-Prompt & Clean Cancellation:**
+   - Validate that every selected path exists, has the expected type (file vs. directory), matches expected extensions, and contains readable data before starting processing.
+   - If the path is missing, empty, or invalid, report a clear diagnostic message and allow the user to re-select without crashing.
+   - If the user cancels the selection dialog or presses Enter with no selection, exit gracefully with an informative notice — **never** generate mock, placeholder, or partial synthetic data (Rule #4).
+5. **Audit Transparency:** Print/display the exact selected file or folder path(s), file count, and size before running analysis or exporting outputs.
+6. **Synchronization:** Apply the same mandatory selection behavior across both the main project and its corresponding `_standalone.py` script (Rule #13.8).
+
+**Mandatory acceptance criterion:** Running any project or `_standalone.py` script without explicit path arguments must prompt the user to select every required input folder/file, validate the selection, handle cancellation cleanly, and never silently import a hard-coded path.
 
 Scope and Priority:
 These standards are global and apply across all projects unless a project-specific requirement explicitly conflicts with a rule. Where a conflict exists, identify it and document the exception rather than silently ignoring the global standard.

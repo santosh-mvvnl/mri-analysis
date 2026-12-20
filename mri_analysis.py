@@ -39,6 +39,7 @@ import glob
 import gzip
 import json
 import math
+import shutil
 import time
 import argparse
 from datetime import datetime
@@ -53,9 +54,12 @@ import pandas as pd
 
 # ----------------- CONSTANTS & CONFIGURATION -----------------
 DISCOMS: List[str] = ["DVVNL", "KESCO", "MVVNL", "PuVVNL", "PVVNL"]
-DEFAULT_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
+# Rule 15: Optional hint only — never silently auto-imported!
+SUGGESTED_MAPPING_FILE = r"D:\Division Name Mapping\UPPCL Division Code Mapping.xlsx"
+DEFAULT_MAPPING_FILE = ""
 DEFAULT_RATE_PER_KW = 10000.0
 DEFAULT_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_cache")
+DEFAULT_TEMP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "duckdb_temp")
 DEFAULT_OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 PLAIN_CSV_MAX_ROWS = 200_000
 EXCEL_MAX_ROWS = 1_048_575
@@ -65,6 +69,187 @@ AUTO_EXCEL_MAX_CELLS = 5_000_000
 STYLED_EXCEL_MAX_ROWS = 10_000
 STREAM_EXCEL_PROGRESS_EVERY = 50_000
 _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+_GIB = 1024 ** 3
+_MIB = 1024 ** 2
+
+
+# ----------------- RULE 14.12: DYNAMIC HOST-AWARE DUCKDB RESOURCE SIZING -----------------
+def _detect_host_memory() -> Tuple[int, int]:
+    """Returns (total_bytes, available_bytes) via psutil or OS stdlib fallbacks."""
+    try:
+        import psutil  # type: ignore
+        vm = psutil.virtual_memory()
+        return int(vm.total), int(vm.available)
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullTotalPhys), int(stat.ullAvailPhys)
+        except Exception:
+            pass
+
+    if os.path.exists("/proc/meminfo"):
+        try:
+            info = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+                for line in mf:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            tot = info.get("MemTotal", 0)
+            avail = info.get("MemAvailable", info.get("MemFree", tot // 2))
+            if tot > 0:
+                return int(tot), int(avail)
+        except Exception:
+            pass
+
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        tot = int(pages * page_sz)
+        if tot > 0:
+            return tot, tot // 2
+    except Exception:
+        pass
+
+    return 4 * _GIB, 2 * _GIB
+
+
+def _parse_size_bytes(size_str: str) -> int:
+    s = str(size_str).strip().upper()
+    m = re.match(r"^([0-9.]+)\s*(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)?$", s)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2) or "B"
+    scale = {
+        "B": 1,
+        "KB": 1000, "KIB": 1024,
+        "MB": 1000 ** 2, "MIB": _MIB,
+        "GB": 1000 ** 3, "GIB": _GIB,
+        "TB": 1000 ** 4, "TIB": 1024 ** 4,
+    }[unit]
+    return int(val * scale)
+
+
+def get_duckdb_resource_config(
+    temp_dir: Optional[str] = None,
+    threads_override: Optional[int] = None,
+    memory_limit_override: Optional[str] = None,
+    max_temp_size_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Computes dynamic, host-aware DuckDB resource limits (Rule 14.12):
+    - memory_limit = max(512 MiB, min(65% of available RAM, 50% of total RAM))
+    - threads bounded by CPU headroom (cores // 2, min 1) & ~0.75 GiB per thread
+    - max_temp_directory_size = max(1 GiB, 50% of free disk space on temp_dir volume)
+    Honors overrides via args or DUCKDB_THREADS / DUCKDB_MEMORY_LIMIT / DUCKDB_TEMP_DIR / DUCKDB_MAX_TEMP_SIZE.
+    """
+    total_ram, avail_ram = _detect_host_memory()
+    cpu_cores = max(1, os.cpu_count() or 2)
+
+    resolved_temp = (
+        temp_dir
+        or os.environ.get("DUCKDB_TEMP_DIR", "").strip()
+        or DEFAULT_TEMP_DIR
+    )
+    resolved_temp = os.path.abspath(resolved_temp)
+    os.makedirs(resolved_temp, exist_ok=True)
+
+    env_mem = os.environ.get("DUCKDB_MEMORY_LIMIT", "").strip()
+    mem_str_ov = (memory_limit_override or env_mem).strip()
+    if mem_str_ov:
+        mem_limit_str = mem_str_ov
+        mem_bytes = _parse_size_bytes(mem_str_ov) or max(512 * _MIB, int(min(avail_ram * 0.65, total_ram * 0.50)))
+    else:
+        mem_bytes = max(512 * _MIB, int(min(avail_ram * 0.65, total_ram * 0.50)))
+        mem_limit_str = f"{int(mem_bytes // _MIB)}MiB"
+
+    env_thr = os.environ.get("DUCKDB_THREADS", "").strip()
+    thr_ov = threads_override if (threads_override and threads_override > 0) else (int(env_thr) if env_thr.isdigit() and int(env_thr) > 0 else 0)
+    if thr_ov > 0:
+        threads = thr_ov
+    else:
+        cpu_bound = max(1, cpu_cores // 2)
+        mem_bound = max(1, int(mem_bytes // int(0.75 * _GIB)))
+        threads = max(1, min(cpu_bound, mem_bound))
+
+    try:
+        free_disk = shutil.disk_usage(resolved_temp).free
+    except Exception:
+        free_disk = 4 * _GIB
+
+    env_max_temp = os.environ.get("DUCKDB_MAX_TEMP_SIZE", "").strip()
+    max_temp_str = (max_temp_size_override or env_max_temp).strip()
+    if not max_temp_str:
+        max_temp_bytes = max(1 * _GIB, int(free_disk * 0.50))
+        max_temp_str = f"{int(max_temp_bytes // _MIB)}MiB"
+
+    return {
+        "threads": int(threads),
+        "memory_limit": mem_limit_str,
+        "memory_bytes": int(mem_bytes),
+        "temp_directory": resolved_temp,
+        "max_temp_directory_size": max_temp_str,
+        "host_cpu_cores": int(cpu_cores),
+        "host_total_ram_gb": round(total_ram / _GIB, 2),
+        "host_avail_ram_gb": round(avail_ram / _GIB, 2),
+        "host_free_disk_gb": round(free_disk / _GIB, 2),
+    }
+
+
+def configure_duckdb_connection(
+    con: duckdb.DuckDBPyConnection,
+    preserve_order: bool = False,
+    resource_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Applies dynamic host-aware limits, disk spilling & cache hygiene (Rule 14.12)."""
+    cfg = resource_cfg or get_duckdb_resource_config()
+    temp_sql = cfg["temp_directory"].replace("\\", "/").replace("'", "''")
+    con.execute(f"SET threads TO {int(cfg['threads'])};")
+    con.execute(f"SET memory_limit = '{cfg['memory_limit']}';")
+    con.execute(f"SET temp_directory = '{temp_sql}';")
+    con.execute(f"SET max_temp_directory_size = '{cfg['max_temp_directory_size']}';")
+    con.execute("SET enable_external_file_cache = false;")
+    con.execute(f"SET preserve_insertion_order = {'true' if preserve_order else 'false'};")
+    return cfg
+
+
+def _is_schema_mismatch_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(tok in msg for tok in (
+        "column", "mismatch", "schema", "binder", "number of columns", "union_by_name", "type"
+    ))
+
+
+def _compute_file_batch_size(file_sizes_mb: Sequence[float], memory_bytes: int) -> int:
+    """Computes safe RAM-scaled multi-file batch size from allocated DuckDB memory budget."""
+    if not file_sizes_mb:
+        return 1
+    avg_mb = max(0.5, sum(file_sizes_mb) / len(file_sizes_mb))
+    budget_mb = max(64.0, (memory_bytes / _MIB) * 0.25)
+    est_batch = int(budget_mb / (avg_mb * 6.0))
+    return max(1, min(len(file_sizes_mb), max(10, est_batch)))
 
 MONTH_NAMES: Dict[str, str] = {
     "01": "January", "02": "February", "03": "March", "04": "April",
@@ -424,7 +609,7 @@ def convert_load_kw_and_range(load_val: Any, unit_val: Any) -> Tuple[Optional[in
 
 
 # ----------------- AUTHORITATIVE DIVISION MAPPING -----------------
-def load_division_mapping_df(mapping_path: str = DEFAULT_MAPPING_FILE) -> Tuple[pd.DataFrame, Dict[str, str], Dict[str, str]]:
+def load_division_mapping_df(mapping_path: str = "") -> Tuple[pd.DataFrame, Dict[str, str], Dict[str, str]]:
     """
     Loads authoritative division hierarchy mapping as a DataFrame (for fast DuckDB SQL join)
     plus numeric-prefix mode evaluators for any unmapped division codes.
@@ -770,7 +955,7 @@ def _save_cache_meta(meta_path: str, meta: Dict[str, Any]):
 def build_parquet_from_master_dir(
     input_dir: str,
     cache_dir: str = DEFAULT_CACHE_DIR,
-    mapping_path: str = DEFAULT_MAPPING_FILE,
+    mapping_path: str = "",
     master_month: str = "",
     master_year: str = "",
     rate_per_kw: float = DEFAULT_RATE_PER_KW,
@@ -779,7 +964,10 @@ def build_parquet_from_master_dir(
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Extracts all qualifying records (OPR_FLG='Y', converted LOAD_KW >= 5) from raw .csv.gz
-    master billing registers using vectorized DuckDB SQL and writes a ZSTD-compressed Parquet lake.
+    master billing registers using dynamic host-aware DuckDB SQL (Rule 14.12):
+    - Dynamic threads, memory_limit, temp_directory, max_temp_directory_size & cache hygiene
+    - RAM-scaled batched execution across large DISCOM file sets
+    - Standard multi-file reads first, enabling union_by_name=true ONLY on schema mismatch
     """
     os.makedirs(cache_dir, exist_ok=True)
     period = parse_folder_period(input_dir)
@@ -795,7 +983,12 @@ def build_parquet_from_master_dir(
         try:
             with open(meta_path, "r", encoding="utf-8") as mf:
                 meta = json.load(mf)
-            if meta.get("source_dir") == os.path.abspath(input_dir) and meta.get("master_month") == eff_month and meta.get("master_year") == eff_year and float(meta.get("rate_per_kw", DEFAULT_RATE_PER_KW)) == float(rate_per_kw):
+            if (
+                meta.get("source_dir") == os.path.abspath(input_dir)
+                and meta.get("master_month") == eff_month
+                and meta.get("master_year") == eff_year
+                and float(meta.get("rate_per_kw", DEFAULT_RATE_PER_KW)) == float(rate_per_kw)
+            ):
                 return parquet_path, meta
         except Exception:
             pass
@@ -806,16 +999,20 @@ def build_parquet_from_master_dir(
         raise FileNotFoundError(f"No valid .csv.gz master billing files found in: {input_dir}")
 
     flist = catalog["filepath"].tolist()
+    total_mb = round(float(catalog["size_mb"].sum()), 2)
+    res_cfg = get_duckdb_resource_config()
     if progress_callback:
-        progress_callback(0.05, f"Discovered {len(flist)} master files. Initializing DuckDB engine...")
+        progress_callback(
+            0.05,
+            f"Discovered {len(flist)} files ({total_mb:.1f} MB). "
+            f"DuckDB: {res_cfg['threads']} thr, {res_cfg['memory_limit']}, spill={res_cfg['max_temp_directory_size']}...",
+        )
 
     con = duckdb.connect(database=":memory:")
     try:
-        con.execute("SET preserve_insertion_order = false;")
-        con.execute(f"SET threads TO {max(2, min(16, os.cpu_count() or 4))};")
+        configure_duckdb_connection(con, preserve_order=False, resource_cfg=res_cfg)
         _register_mapping_tables(con, mapping_path)
 
-        # Discover authentic schema from first file
         sample_cols = [
             r[0] for r in con.execute(
                 "DESCRIBE SELECT * FROM read_csv_auto(?, all_varchar=true, ignore_errors=true)",
@@ -830,28 +1027,49 @@ def build_parquet_from_master_dir(
         base_where = f"UPPER(TRIM(COALESCE({_quote_ident(opr_col)}, ''))) = 'Y'"
         part_files: List[str] = []
         discom_groups = list(catalog.groupby("discom"))
-        tmp_dir = os.path.join(cache_dir, f"_tmp_{period_code}_{int(t0)}")
+        tmp_dir = os.path.join(res_cfg["temp_directory"], f"_shards_{period_code}_{int(t0)}")
         os.makedirs(tmp_dir, exist_ok=True)
+        union_used = False
 
         try:
             for idx, (discom, grp) in enumerate(discom_groups):
-                if progress_callback:
-                    progress_callback(0.08 + 0.80 * (idx / max(1, len(discom_groups))),
-                                      f"DuckDB extracting {discom} ({len(grp)} files)...")
                 g_files = grp["filepath"].tolist()
-                part_path = os.path.join(tmp_dir, f"{_sanitize_filename(discom)}.parquet").replace("\\", "/")
-                flist_sql = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in g_files) + "]"
-                src_expr = f"read_csv_auto({flist_sql}, all_varchar=true, union_by_name=true, ignore_errors=true)"
-                select_sql = _build_derivation_sql(sample_cols, eff_month, eff_year, rate_per_kw, src_expr, base_where)
-                con.execute(f"COPY ({select_sql}) TO '{part_path}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)")
-                part_files.append(part_path)
+                g_sizes = grp["size_mb"].tolist()
+                batch_sz = _compute_file_batch_size(g_sizes, res_cfg["memory_bytes"])
+                batches = [g_files[i:i + batch_sz] for i in range(0, len(g_files), batch_sz)]
+                for b_idx, b_files in enumerate(batches):
+                    if progress_callback:
+                        frac = 0.08 + 0.80 * ((idx + b_idx / max(1, len(batches))) / max(1, len(discom_groups)))
+                        progress_callback(frac, f"DuckDB extracting {discom} batch {b_idx + 1}/{len(batches)} ({len(b_files)} files)...")
+                    part_path = os.path.join(tmp_dir, f"{_sanitize_filename(discom)}_b{b_idx}.parquet").replace("\\", "/")
+                    flist_sql = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in b_files) + "]"
+                    src_std = f"read_csv_auto({flist_sql}, all_varchar=true, ignore_errors=true)"
+                    sel_std = _build_derivation_sql(sample_cols, eff_month, eff_year, rate_per_kw, src_std, base_where)
+                    try:
+                        con.execute(f"COPY ({sel_std}) TO '{part_path}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)")
+                    except Exception as e:
+                        if not _is_schema_mismatch_error(e):
+                            raise
+                        union_used = True
+                        print(f"[Info] Schema mismatch in {discom} batch {b_idx + 1}; retrying with union_by_name=true", file=sys.stderr)
+                        src_uni = f"read_csv_auto({flist_sql}, all_varchar=true, union_by_name=true, ignore_errors=true)"
+                        sel_uni = _build_derivation_sql(sample_cols, eff_month, eff_year, rate_per_kw, src_uni, base_where)
+                        con.execute(f"COPY ({sel_uni}) TO '{part_path}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)")
+                    part_files.append(part_path)
 
             if progress_callback:
-                progress_callback(0.92, "Merging DISCOM Parquet shards into unified ZSTD dataset...")
+                progress_callback(0.92, "Merging Parquet shards into unified ZSTD dataset...")
 
             tmp_out = parquet_path + ".tmp"
             p_sql = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in part_files) + "]"
-            con.execute(f"COPY (SELECT * FROM read_parquet({p_sql}, union_by_name=true)) TO '{tmp_out.replace(os.sep, '/')}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)")
+            try:
+                con.execute(f"COPY (SELECT * FROM read_parquet({p_sql})) TO '{tmp_out.replace(os.sep, '/')}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)")
+            except Exception as e:
+                if not _is_schema_mismatch_error(e):
+                    raise
+                union_used = True
+                print("[Info] Shard schema mismatch detected; merging with union_by_name=true", file=sys.stderr)
+                con.execute(f"COPY (SELECT * FROM read_parquet({p_sql}, union_by_name=true)) TO '{tmp_out.replace(os.sep, '/')}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)")
             os.replace(tmp_out, parquet_path)
 
             row_cnt = int(con.execute("SELECT COUNT(*) FROM read_parquet(?)", [parquet_path]).fetchone()[0])
@@ -873,8 +1091,12 @@ def build_parquet_from_master_dir(
     meta = {
         "parquet_path": os.path.abspath(parquet_path),
         "source_dir": os.path.abspath(input_dir),
+        "mapping_file": os.path.abspath(mapping_path) if mapping_path else "",
         "source_type": "raw_master_dir",
         "files_processed": len(flist),
+        "source_size_mb": total_mb,
+        "union_by_name_triggered": union_used,
+        "duckdb_resources": {k: res_cfg[k] for k in ("threads", "memory_limit", "max_temp_directory_size")},
         "master_month": eff_month,
         "master_year": eff_year,
         "billing_period_code": period_code,
@@ -942,8 +1164,7 @@ def build_parquet_from_dossier_csv(
 
     con = duckdb.connect(database=":memory:")
     try:
-        con.execute("SET preserve_insertion_order = false;")
-        con.execute(f"SET threads TO {max(2, min(16, os.cpu_count() or 4))};")
+        configure_duckdb_connection(con, preserve_order=False)
         _register_mapping_tables(con, mapping_path)
 
         norm_path = csv_gz_path.replace("\\", "/")
@@ -1015,8 +1236,7 @@ def list_cached_parquets(cache_dir: str = DEFAULT_CACHE_DIR) -> List[Dict[str, A
 # ----------------- PARAMETERIZED DUCKDB QUERY HELPERS -----------------
 def _connect_ro() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(database=":memory:")
-    con.execute("SET preserve_insertion_order = false;")
-    con.execute(f"SET threads TO {max(2, min(16, os.cpu_count() or 4))};")
+    configure_duckdb_connection(con, preserve_order=False)
     return con
 
 
@@ -2103,6 +2323,74 @@ def _prompt_master_data_source() -> Tuple[str, str]:
         print(f"[Error] Not a valid folder or .parquet file: {norm}. Please try again.", file=sys.stderr)
 
 
+def _choose_mapping_file_dialog(initial_dir: str = "") -> str:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.getcwd()
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update()
+        chosen = filedialog.askopenfilename(
+            title="Select Division Code Mapping Excel File",
+            initialdir=start_dir,
+            filetypes=[("Excel Workbooks", "*.xlsx *.xls"), ("All Files", "*.*")],
+        ) or ""
+        root.destroy()
+        return os.path.normpath(chosen) if chosen else ""
+    except Exception:
+        return ""
+
+
+def _prompt_mapping_file(suggested_path: str = "") -> str:
+    """
+    Rule 15: Interactively asks the user to select the Division Code Mapping Excel file.
+    Returns absolute validated path, or "" if cancelled by user.
+    """
+    hint_dir = os.path.dirname(suggested_path) if (suggested_path and os.path.isdir(os.path.dirname(suggested_path))) else os.getcwd()
+    print("Waiting for user to select the Division Code Mapping Excel file (.xlsx/.xls)...")
+    chosen = _choose_mapping_file_dialog(hint_dir)
+    if chosen and os.path.isfile(chosen) and chosen.lower().endswith((".xlsx", ".xls")):
+        print(f"[Selected] Division Mapping file: {os.path.abspath(chosen)}")
+        return os.path.abspath(chosen)
+
+    while True:
+        try:
+            prompt_txt = "Enter Division Code Mapping Excel path (.xlsx/.xls)"
+            if suggested_path and os.path.isfile(suggested_path):
+                prompt_txt += f" [hint: {suggested_path}]"
+            prompt_txt += " (press Enter to cancel): "
+            raw = input(prompt_txt).strip().strip('"').strip("'")
+        except EOFError:
+            raw = ""
+        if not raw:
+            print("Division Mapping file selection cancelled. Exiting.", file=sys.stderr)
+            return ""
+        norm = os.path.abspath(os.path.normpath(raw))
+        if os.path.isfile(norm) and norm.lower().endswith((".xlsx", ".xls")):
+            return norm
+        print(f"[Error] Not a valid Excel workbook (.xlsx/.xls): {norm}. Please try again.", file=sys.stderr)
+
+
+def _print_import_audit(source_label: str, source_path: str, file_count: int, total_mb: float, mapping_path: str = ""):
+    """Rule 15.5: Displays exact selected path(s), count, size, and DuckDB host resource limits."""
+    res_cfg = get_duckdb_resource_config()
+    print("\n" + "-" * 96)
+    print("IMPORT & RESOURCE AUDIT SUMMARY (Rules #14.12 & #15)")
+    print("-" * 96)
+    print(f"  {source_label:<22}: {source_path} ({format_in(file_count)} file(s), {total_mb:.2f} MB)")
+    if mapping_path:
+        m_mb = os.path.getsize(mapping_path) / (1024 * 1024) if os.path.isfile(mapping_path) else 0.0
+        print(f"  {'Division Mapping':<22}: {mapping_path} ({m_mb:.2f} MB)")
+    print(
+        f"  {'DuckDB Allocation':<22}: threads={res_cfg['threads']} (of {res_cfg['host_cpu_cores']} cores), "
+        f"memory_limit={res_cfg['memory_limit']} (host {res_cfg['host_avail_ram_gb']}/{res_cfg['host_total_ram_gb']} GiB), "
+        f"temp={res_cfg['temp_directory']} (cap {res_cfg['max_temp_directory_size']})"
+    )
+    print("-" * 96)
+
+
 def _parse_cli_filters(raw_filters: Optional[List[str]]) -> Dict[str, List[str]]:
     parsed: Dict[str, List[str]] = {}
     for item in raw_filters or []:
@@ -2140,7 +2428,11 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument("--parquet", default="", help="Use an existing MRI Parquet cache directly")
     parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR, help="Directory for ZSTD Parquet cache")
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Directory for exported summary/list reports")
-    parser.add_argument("--mapping-file", default=DEFAULT_MAPPING_FILE, help="Path to UPPCL Division Code Mapping.xlsx")
+    parser.add_argument("--mapping-file", default="", help="Path to Division Code Mapping Excel file (.xlsx/.xls); prompted interactively if omitted")
+    parser.add_argument("--duckdb-threads", type=int, default=0, help="Optional override for DuckDB thread count (env: DUCKDB_THREADS)")
+    parser.add_argument("--duckdb-memory-limit", default="", help="Optional override for DuckDB memory_limit, e.g. 4GiB (env: DUCKDB_MEMORY_LIMIT)")
+    parser.add_argument("--duckdb-temp-dir", default="", help="Optional override for DuckDB temp spill directory (env: DUCKDB_TEMP_DIR)")
+    parser.add_argument("--duckdb-max-temp-size", default="", help="Optional override for DuckDB max_temp_directory_size, e.g. 20GiB (env: DUCKDB_MAX_TEMP_SIZE)")
     parser.add_argument("--month", default="", help="Manual Master Month override (01-12)")
     parser.add_argument("--year", default="", help="Manual Master Year override (YYYY)")
     parser.add_argument("--rate-per-kw", type=float, default=DEFAULT_RATE_PER_KW, help="CA ceiling rate in Rs/kW/Month (default: 10000)")
@@ -2159,9 +2451,22 @@ def main(argv: Optional[List[str]] = None):
     parser.add_argument("--rebuild-cache", action="store_true", help="Force re-extraction from source CSV.GZ files")
     args = parser.parse_args(argv)
 
-    # 1. Resolve or build Parquet cache
+    if args.duckdb_threads and args.duckdb_threads > 0:
+        os.environ["DUCKDB_THREADS"] = str(args.duckdb_threads)
+    if args.duckdb_memory_limit.strip():
+        os.environ["DUCKDB_MEMORY_LIMIT"] = args.duckdb_memory_limit.strip()
+    if args.duckdb_temp_dir.strip():
+        os.environ["DUCKDB_TEMP_DIR"] = args.duckdb_temp_dir.strip()
+    if args.duckdb_max_temp_size.strip():
+        os.environ["DUCKDB_MAX_TEMP_SIZE"] = args.duckdb_max_temp_size.strip()
+
     parquet_path = ""
     meta: Dict[str, Any] = {}
+    mapping_path = args.mapping_file.strip().strip('"').strip("'")
+    if mapping_path and not (os.path.isfile(mapping_path) and mapping_path.lower().endswith((".xlsx", ".xls"))):
+        print(f"[Error] Invalid --mapping-file (must be an existing .xlsx/.xls workbook): {mapping_path}", file=sys.stderr)
+        sys.exit(1)
+
     if args.parquet:
         parquet_path = os.path.abspath(args.parquet)
         if not os.path.exists(parquet_path):
@@ -2170,9 +2475,19 @@ def main(argv: Optional[List[str]] = None):
         mp = parquet_path.replace("_mri_dataset.parquet", "_mri_metadata.json")
         if os.path.exists(mp):
             meta = json.load(open(mp, "r", encoding="utf-8"))
+        _print_import_audit("Parquet Source", parquet_path, 1, os.path.getsize(parquet_path) / (1024 * 1024))
     elif args.bootstrap_csv:
+        b_path = os.path.abspath(args.bootstrap_csv)
+        if not os.path.isfile(b_path):
+            print(f"[Error] Bootstrap CSV/CSV.GZ not found: {b_path}", file=sys.stderr)
+            sys.exit(1)
+        if not mapping_path:
+            mapping_path = _prompt_mapping_file(SUGGESTED_MAPPING_FILE)
+            if not mapping_path:
+                sys.exit(0)
+        _print_import_audit("Bootstrap Dossier", b_path, 1, os.path.getsize(b_path) / (1024 * 1024), mapping_path)
         parquet_path, meta = build_parquet_from_dossier_csv(
-            args.bootstrap_csv, cache_dir=args.cache_dir, mapping_path=args.mapping_file,
+            b_path, cache_dir=args.cache_dir, mapping_path=mapping_path,
             master_month=args.month, master_year=args.year, rate_per_kw=args.rate_per_kw,
             force_refresh=args.rebuild_cache, progress_callback=lambda f, m: print(f"[{int(f*100):3d}%] {m}")
         )
@@ -2187,6 +2502,7 @@ def main(argv: Optional[List[str]] = None):
                 mp = parquet_path.replace("_mri_dataset.parquet", "_mri_metadata.json")
                 if os.path.exists(mp):
                     meta = json.load(open(mp, "r", encoding="utf-8"))
+                _print_import_audit("Parquet Source", parquet_path, 1, os.path.getsize(parquet_path) / (1024 * 1024))
             else:
                 input_dir = src_val
 
@@ -2194,8 +2510,20 @@ def main(argv: Optional[List[str]] = None):
             if not input_dir or not os.path.isdir(input_dir):
                 print(f"[Error] Valid Master Data folder not provided: {input_dir}", file=sys.stderr)
                 sys.exit(1)
+            if not mapping_path:
+                mapping_path = _prompt_mapping_file(SUGGESTED_MAPPING_FILE)
+                if not mapping_path:
+                    sys.exit(0)
+            cat_preview = discover_master_files(input_dir)
+            if cat_preview.empty:
+                print(f"[Error] No valid .csv.gz master billing files found in: {input_dir}", file=sys.stderr)
+                sys.exit(1)
+            _print_import_audit(
+                "Master Data Folder", os.path.abspath(input_dir),
+                len(cat_preview), float(cat_preview["size_mb"].sum()), mapping_path
+            )
             parquet_path, meta = build_parquet_from_master_dir(
-                input_dir, cache_dir=args.cache_dir, mapping_path=args.mapping_file,
+                input_dir, cache_dir=args.cache_dir, mapping_path=mapping_path,
                 master_month=args.month, master_year=args.year, rate_per_kw=args.rate_per_kw,
                 force_refresh=args.rebuild_cache, progress_callback=lambda f, m: print(f"[{int(f*100):3d}%] {m}")
             )

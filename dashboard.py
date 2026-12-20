@@ -36,7 +36,6 @@ import streamlit as st
 from mri_analysis import (
     COLUMN_PRESETS,
     DEFAULT_CACHE_DIR,
-    DEFAULT_MAPPING_FILE,
     DEFAULT_RATE_PER_KW,
     EXCEL_MAX_ROWS,
     FILTER_COL_NAMES,
@@ -44,12 +43,14 @@ from mri_analysis import (
     MONTH_NAMES,
     PLAIN_CSV_MAX_ROWS,
     STYLED_EXCEL_MAX_ROWS,
+    SUGGESTED_MAPPING_FILE,
     build_parquet_from_dossier_csv,
     build_parquet_from_master_dir,
     export_excel_streaming,
     format_currency_dual,
     format_in,
     generate_excel_export,
+    get_duckdb_resource_config,
     get_parquet_columns,
     list_cached_parquets,
     parse_folder_period,
@@ -501,6 +502,22 @@ def browse_for_folder(initial_dir: str = "") -> str:
         return ""
 
 
+def browse_for_mapping_file(initial_dir: str = "") -> str:
+    start_dir = initial_dir if initial_dir and os.path.isdir(initial_dir) else BASE_DIR
+    script = (
+        "import os, sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); r.update(); "
+        "d = filedialog.askopenfilename(title='Select Division Code Mapping Excel File', "
+        "initialdir=sys.argv[1], filetypes=[('Excel Workbooks', '*.xlsx *.xls'), ('All Files', '*.*')]); "
+        "r.destroy(); print(os.path.normpath(d) if d else '')"
+    )
+    try:
+        res = subprocess.run([sys.executable, "-c", script, start_dir], capture_output=True, text=True, timeout=120)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
 # ----------------- CACHED DUCKDB READERS -----------------
 @st.cache_data(show_spinner=False)
 def cached_domains(parquet_path: str, mtime: float) -> Dict[str, List[str]]:
@@ -540,6 +557,8 @@ def cached_columns(parquet_path: str, mtime: float) -> List[str]:
 # ----------------- SESSION STATE -----------------
 if "folder_path" not in st.session_state:
     st.session_state.folder_path = ""
+if "mapping_file" not in st.session_state:
+    st.session_state.mapping_file = ""
 if "active_parquet" not in st.session_state:
     st.session_state.active_parquet = ""
 if "active_meta" not in st.session_state:
@@ -600,7 +619,35 @@ with p4:
 with p5:
     btn_refresh = st.button("🔄 Refresh Cache", use_container_width=True)
 
-with st.expander("🛠️ Data Source, Cached Parquet Switcher & Period / CA Ceiling Override", expanded=False):
+with st.expander("🛠️ Data Source, Division Mapping File, DuckDB Resources & Period Override", expanded=False):
+    mp1, mp2 = st.columns([4.5, 1.3])
+    with mp1:
+        mp_in = st.text_input(
+            "Division Code Mapping Excel File (.xlsx/.xls) — Required for Extraction / Bootstrap (Rule #15):",
+            value=st.session_state.mapping_file,
+            placeholder=f"Select or paste mapping workbook path (hint: {SUGGESTED_MAPPING_FILE})",
+            key="expander_mapping_input",
+        )
+        if mp_in != st.session_state.mapping_file:
+            st.session_state.mapping_file = mp_in
+    with mp2:
+        st.write("")
+        st.write("")
+        if st.button("📄 Browse Mapping", key="expander_mapping_browse", use_container_width=True):
+            hint_dir = os.path.dirname(st.session_state.mapping_file or SUGGESTED_MAPPING_FILE)
+            chosen_m = browse_for_mapping_file(hint_dir)
+            if chosen_m:
+                st.session_state.mapping_file = chosen_m
+                st.rerun()
+
+    _rcfg = get_duckdb_resource_config()
+    st.caption(
+        f"🦆 **DuckDB Host Allocation (Rule #14.12):** "
+        f"`{_rcfg['threads']}` threads (of {_rcfg['host_cpu_cores']} cores) • "
+        f"`memory_limit={_rcfg['memory_limit']}` (host {_rcfg['host_avail_ram_gb']}/{_rcfg['host_total_ram_gb']} GiB) • "
+        f"`max_temp={_rcfg['max_temp_directory_size']}` • `temp={_rcfg['temp_directory']}`"
+    )
+
     sc1, sc2, sc3, sc4 = st.columns([3.0, 1.4, 1.1, 1.5])
     cached_list = list_cached_parquets(DEFAULT_CACHE_DIR)
     with sc1:
@@ -634,31 +681,38 @@ with st.expander("🛠️ Data Source, Cached Parquet Switcher & Period / CA Cei
 
     if os.path.exists(BOOTSTRAP_DOSSIER):
         if st.button("⚡ Fast Bootstrap Parquet from Existing ALL_UP_matching.csv.gz", use_container_width=False):
-            pbar = st.progress(0.0)
-            msg = st.empty()
-            pq, m_out = build_parquet_from_dossier_csv(
-                BOOTSTRAP_DOSSIER,
-                cache_dir=DEFAULT_CACHE_DIR,
-                mapping_path=DEFAULT_MAPPING_FILE,
-                master_month=ov_month,
-                master_year=ov_year,
-                rate_per_kw=ca_rate,
-                force_refresh=True,
-                progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
-            )
-            pbar.empty()
-            msg.empty()
-            st.session_state.active_parquet = pq
-            st.session_state.active_meta = m_out
-            st.session_state.user_choices = {}
-            st.cache_data.clear()
-            st.success(f"Parquet built: {format_in(m_out['row_count'])} rows in {m_out['build_seconds']}s.")
-            st.rerun()
+            m_path = st.session_state.mapping_file.strip().strip('"').strip("'")
+            if not (m_path and os.path.isfile(m_path) and m_path.lower().endswith((".xlsx", ".xls"))):
+                st.error("⚠️ Please select a valid Division Code Mapping Excel file (.xlsx/.xls) above first (Rule #15).")
+            else:
+                pbar = st.progress(0.0)
+                msg = st.empty()
+                pq, m_out = build_parquet_from_dossier_csv(
+                    BOOTSTRAP_DOSSIER,
+                    cache_dir=DEFAULT_CACHE_DIR,
+                    mapping_path=m_path,
+                    master_month=ov_month,
+                    master_year=ov_year,
+                    rate_per_kw=ca_rate,
+                    force_refresh=True,
+                    progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
+                )
+                pbar.empty()
+                msg.empty()
+                st.session_state.active_parquet = pq
+                st.session_state.active_meta = m_out
+                st.session_state.user_choices = {}
+                st.cache_data.clear()
+                st.success(f"Parquet built: {format_in(m_out['row_count'])} rows in {m_out['build_seconds']}s.")
+                st.rerun()
 
 if btn_load or btn_refresh:
     src_dir = st.session_state.folder_path.strip().strip('"').strip("'")
+    m_path = st.session_state.mapping_file.strip().strip('"').strip("'")
     if not os.path.isdir(src_dir):
-        st.error(f"Folder not found: `{src_dir}`")
+        st.error(f"Folder not found: `{src_dir}`. Please select a valid Master Data folder (Rule #15).")
+    elif not (m_path and os.path.isfile(m_path) and m_path.lower().endswith((".xlsx", ".xls"))):
+        st.error("⚠️ Please select a valid **Division Code Mapping Excel file (.xlsx/.xls)** in the expander above before extracting (Rule #15).")
     else:
         pbar = st.progress(0.0)
         msg = st.empty()
@@ -666,7 +720,7 @@ if btn_load or btn_refresh:
             pq, m_out = build_parquet_from_master_dir(
                 src_dir,
                 cache_dir=DEFAULT_CACHE_DIR,
-                mapping_path=DEFAULT_MAPPING_FILE,
+                mapping_path=m_path,
                 master_month=ov_month,
                 master_year=ov_year,
                 rate_per_kw=ca_rate,
@@ -688,16 +742,29 @@ if btn_load or btn_refresh:
 # Require explicit Master Data selection before loading dashboard analytics
 active_parquet = st.session_state.active_parquet
 if not active_parquet or not os.path.exists(active_parquet):
-    st.info("👆 **Please select your Master Data source** to begin analysis (no dataset is auto-loaded on startup).")
+    st.info("👆 **Please select your Master Data source** to begin analysis (no dataset or mapping file is auto-imported on startup — Rule #15).")
     sel_c1, sel_c2 = st.columns(2)
     with sel_c1:
-        st.markdown("##### 📂 Option 1: Select Master Data Folder (`.csv.gz` registers)")
-        st.caption("Click **Browse** above to pick a folder via Windows Explorer, or paste the folder path, then click **🚀 Load / Extract**.")
-        if st.button("📂 Browse Master Data Folder", key="welcome_browse_btn", use_container_width=True):
-            chosen_w = browse_for_folder(st.session_state.folder_path)
-            if chosen_w:
-                st.session_state.folder_path = chosen_w
-                st.rerun()
+        st.markdown("##### 📂 Option 1: Select Master Data Folder & Mapping File")
+        st.caption("Select both the raw Master Data folder (`.csv.gz` registers) and the Division Code Mapping workbook (`.xlsx/.xls`), then click **🚀 Load / Extract**.")
+        wc_b1, wc_b2 = st.columns(2)
+        with wc_b1:
+            if st.button("📂 Browse Master Data Folder", key="welcome_browse_btn", use_container_width=True):
+                chosen_w = browse_for_folder(st.session_state.folder_path)
+                if chosen_w:
+                    st.session_state.folder_path = chosen_w
+                    st.rerun()
+        with wc_b2:
+            if st.button("📄 Browse Mapping Excel", key="welcome_mapping_btn", use_container_width=True):
+                hint_dir = os.path.dirname(st.session_state.mapping_file or SUGGESTED_MAPPING_FILE)
+                chosen_m = browse_for_mapping_file(hint_dir)
+                if chosen_m:
+                    st.session_state.mapping_file = chosen_m
+                    st.rerun()
+        st.caption(
+            f"**Folder:** `{st.session_state.folder_path or 'Not selected'}`  \n"
+            f"**Mapping:** `{st.session_state.mapping_file or 'Not selected'}`"
+        )
     with sel_c2:
         st.markdown("##### ⚡ Option 2: Open an Existing DuckDB Parquet Cache")
         welcome_caches = list_cached_parquets(DEFAULT_CACHE_DIR)
@@ -724,20 +791,24 @@ if not active_parquet or not os.path.exists(active_parquet):
         st.markdown("---")
         st.markdown("##### 🚀 Option 3: Bootstrap from Existing Consolidated Dossier")
         if st.button("⚡ Build Parquet Cache from Existing ALL_UP_matching.csv.gz", key="welcome_bootstrap_btn"):
-            pbar = st.progress(0.0)
-            msg = st.empty()
-            pq, m_out = build_parquet_from_dossier_csv(
-                BOOTSTRAP_DOSSIER,
-                cache_dir=DEFAULT_CACHE_DIR,
-                mapping_path=DEFAULT_MAPPING_FILE,
-                force_refresh=True,
-                progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
-            )
-            pbar.empty()
-            msg.empty()
-            st.session_state.active_parquet = pq
-            st.session_state.active_meta = m_out
-            st.rerun()
+            m_path = st.session_state.mapping_file.strip().strip('"').strip("'")
+            if not (m_path and os.path.isfile(m_path) and m_path.lower().endswith((".xlsx", ".xls"))):
+                st.error("⚠️ Please select a valid Division Code Mapping Excel file (.xlsx/.xls) in Option 1 first (Rule #15).")
+            else:
+                pbar = st.progress(0.0)
+                msg = st.empty()
+                pq, m_out = build_parquet_from_dossier_csv(
+                    BOOTSTRAP_DOSSIER,
+                    cache_dir=DEFAULT_CACHE_DIR,
+                    mapping_path=m_path,
+                    force_refresh=True,
+                    progress_callback=lambda f, t: (pbar.progress(f), msg.caption(t)),
+                )
+                pbar.empty()
+                msg.empty()
+                st.session_state.active_parquet = pq
+                st.session_state.active_meta = m_out
+                st.rerun()
     st.stop()
 
 pq_mtime = os.path.getmtime(active_parquet)

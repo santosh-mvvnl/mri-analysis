@@ -48,8 +48,10 @@ Desktop.ini
 $RECYCLE.BIN/
 *.log
 
-# Heavy consumer dossier archives & local DuckDB Parquet caches
+# Heavy consumer dossier archives, DuckDB Parquet caches & temp spill directories
 output/consumer_dossiers/
 static/
 data_cache/
 mri_output/
+duckdb_temp/
+*.duckdb.tmp
