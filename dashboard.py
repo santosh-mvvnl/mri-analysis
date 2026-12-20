@@ -557,6 +557,12 @@ def cached_columns(parquet_path: str, mtime: float) -> List[str]:
 # ----------------- SESSION STATE -----------------
 if "folder_path" not in st.session_state:
     st.session_state.folder_path = ""
+if "folder_path_widget" not in st.session_state:
+    st.session_state.folder_path_widget = st.session_state.folder_path
+if "ov_month_widget" not in st.session_state:
+    st.session_state.ov_month_widget = ""
+if "ov_year_widget" not in st.session_state:
+    st.session_state.ov_year_widget = ""
 if "mapping_file" not in st.session_state:
     st.session_state.mapping_file = ""
 if "active_parquet" not in st.session_state:
@@ -572,12 +578,30 @@ if "committed_bases" not in st.session_state:
 if "last_searches" not in st.session_state:
     st.session_state.last_searches = {}
 
+
+def _resolve_pending_period(folder_path: str, ov_month: str, ov_year: str) -> Dict[str, Any]:
+    """Resolves the selected/pending period immediately including manual month/year overrides."""
+    base = parse_folder_period(folder_path) if folder_path else {"month": "", "year": "", "code": "", "display": "Not Selected"}
+    eff_m = ov_month.strip() or base.get("month", "")
+    eff_y = ov_year.strip() or base.get("year", "")
+    is_override = bool(ov_month.strip() or ov_year.strip())
+    if eff_m and eff_y and eff_m in MONTH_NAMES:
+        label = f"{MONTH_NAMES[eff_m]} {eff_y}" + (" (Override)" if is_override else "")
+        code = f"{eff_m}{eff_y}"
+    elif eff_m and eff_m in MONTH_NAMES:
+        label = f"{MONTH_NAMES[eff_m]} (Year Pending)"
+        code = ""
+    else:
+        label = base.get("display", "Not Selected")
+        code = base.get("code", "")
+    return {"month": eff_m, "year": eff_y, "code": code, "display": label, "is_override": is_override}
+
+
 # ----------------- HEADER BANNER -----------------
 meta = st.session_state.active_meta or {}
-period_badge = (
-    meta.get("billing_month_label")
-    or (parse_folder_period(st.session_state.folder_path)["display"] if st.session_state.folder_path else "Select Master Data")
-)
+loaded_label = str(meta.get("billing_month_label") or "").strip()
+loaded_code = str(meta.get("billing_period_code") or "").strip()
+period_badge = f"Loaded: {loaded_label}" if (st.session_state.active_parquet and loaded_label) else "No Dataset Loaded"
 
 render_html(f"""
 <div class="header-banner">
@@ -585,16 +609,18 @@ render_html(f"""
         <div class="header-title">⚡ UPPCL Master Billing MRI Analysis Dashboard</div>
         <div class="header-sub">DuckDB Vectorized Engine • Pure Authentic Portal Data • Criteria: OPR_FLG = 'Y', Converted LOAD ≥ 5 KW (All Billing Cycles)</div>
     </div>
-    <div class="header-badge">📅 {html.escape(str(period_badge))}</div>
+    <div class="header-badge">📅 {html.escape(period_badge)}</div>
 </div>
 """)
 
 # ----------------- TOP CONTROL BAR -----------------
-p1, p2, p3, p4, p5 = st.columns([3.6, 1.1, 2.0, 1.4, 1.4])
+p1, p2, p3, p4, p5 = st.columns([3.6, 1.1, 2.2, 1.4, 1.4])
 with p1:
+    if st.session_state.folder_path_widget != st.session_state.folder_path:
+        st.session_state.folder_path_widget = st.session_state.folder_path
     folder_in = st.text_input(
         "Master Data Folder Path",
-        value=st.session_state.folder_path,
+        key="folder_path_widget",
         placeholder="Select or paste Master Data folder path...",
         label_visibility="collapsed",
     )
@@ -605,19 +631,35 @@ with p2:
         chosen = browse_for_folder(st.session_state.folder_path)
         if chosen:
             st.session_state.folder_path = chosen
+            st.session_state.folder_path_widget = chosen
             st.rerun()
-p_info = parse_folder_period(st.session_state.folder_path) if st.session_state.folder_path else {"display": "Not Selected"}
+p_info = _resolve_pending_period(
+    st.session_state.folder_path,
+    st.session_state.ov_month_widget,
+    st.session_state.ov_year_widget,
+)
 with p3:
     render_html(f"""
     <div style="background:#0F172A;border:1px solid #334155;border-radius:8px;padding:7px 12px;height:38px;display:flex;align-items:center;justify-content:space-between;">
-        <span style="font-size:0.78rem;color:#94A3B8;">Detected Period:</span>
-        <span style="font-size:0.86rem;font-weight:700;color:#38BDF8;">{html.escape(p_info['display'])}</span>
+        <span style="font-size:0.78rem;color:#94A3B8;">Selected Period:</span>
+        <span style="font-size:0.84rem;font-weight:700;color:#38BDF8;">{html.escape(p_info['display'])}</span>
     </div>
     """)
 with p4:
     btn_load = st.button("🚀 Load / Extract", type="primary", use_container_width=True)
 with p5:
     btn_refresh = st.button("🔄 Refresh Cache", use_container_width=True)
+
+if (
+    st.session_state.active_parquet
+    and loaded_code
+    and p_info.get("code")
+    and p_info["code"] != loaded_code
+):
+    st.info(
+        f"ℹ️ Selected period **{p_info['display']}** differs from currently loaded dataset **{loaded_label}**. "
+        "Select your Division Code Mapping Excel file (in the expander below) and click **🚀 Load / Extract** to switch months."
+    )
 
 with st.expander("🛠️ Data Source, Division Mapping File, DuckDB Resources & Period Override", expanded=False):
     mp1, mp2 = st.columns([4.5, 1.3])
@@ -652,16 +694,13 @@ with st.expander("🛠️ Data Source, Division Mapping File, DuckDB Resources &
     cached_list = list_cached_parquets(DEFAULT_CACHE_DIR)
     with sc1:
         if cached_list:
-            cache_labels = {
-                c["parquet_path"]: f"{c.get('billing_month_label', os.path.basename(c['parquet_path']))} ({format_in(c.get('row_count', 0))} rows, {c.get('parquet_size_mb', 0)} MB)"
-                for c in cached_list
-            }
-            cur_idx = 0
+            cache_labels = {"": "— Select a cached dataset —"}
+            for c in cached_list:
+                cache_labels[c["parquet_path"]] = f"{c.get('billing_month_label', os.path.basename(c['parquet_path']))} ({format_in(c.get('row_count', 0))} rows, {c.get('parquet_size_mb', 0)} MB)"
             paths = list(cache_labels.keys())
-            if st.session_state.active_parquet in paths:
-                cur_idx = paths.index(st.session_state.active_parquet)
+            cur_idx = paths.index(st.session_state.active_parquet) if st.session_state.active_parquet in paths else 0
             chosen_p = st.selectbox("Switch Cached Parquet Dataset:", paths, index=cur_idx, format_func=lambda p: cache_labels[p])
-            if chosen_p != st.session_state.active_parquet:
+            if chosen_p and chosen_p != st.session_state.active_parquet:
                 st.session_state.active_parquet = chosen_p
                 st.session_state.active_meta = next(c for c in cached_list if c["parquet_path"] == chosen_p)
                 st.session_state.user_choices = {}
@@ -673,9 +712,10 @@ with st.expander("🛠️ Data Source, Division Mapping File, DuckDB Resources &
             "Master Month Override",
             options=[""] + [f"{i:02d}" for i in range(1, 13)],
             format_func=lambda m: "Auto" if not m else f"{m} - {MONTH_NAMES[m]}",
+            key="ov_month_widget",
         )
     with sc3:
-        ov_year = st.text_input("Year Override", value="", placeholder="Auto")
+        ov_year = st.text_input("Year Override", placeholder="Auto", key="ov_year_widget")
     with sc4:
         ca_rate = st.number_input("CA Ceiling (₹/kW/Mo)", min_value=100.0, value=float(DEFAULT_RATE_PER_KW), step=1000.0)
 
